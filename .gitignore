@@ -1,0 +1,6 @@
+.wisdom/
+private/
+.claude/settings.local.json
+.codex/hooks.json
+wisdom.yaml
+.pi/settings.json
