@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wisdom Fleet · technical architecture</title>
+<style>
+  :root {
+    --bg: #f4f3ef; --card: #ffffff; --ink: #1c1c1f; --muted: #66666d; --line: #8a8a93; --edge: #d6d4cd;
+    --proc: #eef1fb; --proc-s: #6b7fd1; --seat: #fbf4e6; --seat-s: #c99a3c; --store: #edf6f0; --store-s: #4f9a6c;
+    --ext: #f2f2f2; --ext-s: #9a9aa2; --accent: #3555c9; --warn: #b4540a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --card: #1c1c20; --ink: #ececef; --muted: #a0a0a8; --line: #8c8c96; --edge: #2e2e34;
+      --proc: #1f2438; --proc-s: #7d8fe0; --seat: #2e2616; --seat-s: #c99a3c; --store: #16281e; --store-s: #5fb282;
+      --ext: #24242a; --ext-s: #6c6c75; --accent: #8ea4ff; --warn: #f0a868; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1400px; margin: 0 auto; padding: 28px 24px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  section { background: var(--card); border: 1px solid var(--edge); border-radius: 14px; padding: 20px 22px; margin-bottom: 22px; }
+  h2 { font-size: 16px; margin: 0 0 4px; }
+  section > p { color: var(--muted); margin: 0 0 12px; font-size: 13px; }
+  svg { width: 100%; height: auto; display: block; }
+  svg text { fill: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .t { font-size: 13px; font-weight: 650; }
+  .l { font-size: 11.5px; fill: var(--muted); }
+  .m { font-size: 11.5px; fill: var(--muted); font-family: ui-monospace, Consolas, monospace; }
+  .cap { font-size: 12px; font-weight: 650; fill: var(--muted); letter-spacing: .02em; }
+  .proc { fill: var(--proc); stroke: var(--proc-s); stroke-width: 1.3; }
+  .seat { fill: var(--seat); stroke: var(--seat-s); stroke-width: 1.3; }
+  .store { fill: var(--store); stroke: var(--store-s); stroke-width: 1.3; }
+  .ext { fill: var(--ext); stroke: var(--ext-s); stroke-width: 1.2; }
+  .inner { fill: var(--card); stroke: var(--edge); stroke-width: 1.1; }
+  .frame { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 6 5; }
+  .ghost { fill: var(--seat); stroke: var(--seat-s); stroke-width: 1; opacity: .45; }
+  .w { fill: none; stroke: var(--line); stroke-width: 1.5; }
+  .w.dash { stroke-dasharray: 5 4; }
+  .life { stroke: var(--edge); stroke-width: 1.4; stroke-dasharray: 4 4; }
+  .badge circle { fill: var(--accent); }
+  .badge text { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+  .note { font-size: 11.5px; font-style: italic; fill: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 14px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--edge); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.n { width: 34px; } td.n span { display: inline-block; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; text-align: center; line-height: 20px; }
+  code { font: 12.5px ui-monospace, Consolas, monospace; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
+  .legend i { display: inline-block; width: 14px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Wisdom Fleet · technical architecture</h1>
+  <p class="sub">As built in <code>src/</code> on 20 Dec 2026 (milestone 1). Windows-native, Node 24, no agent SDK: the fleet drives unmodified interactive <code>claude</code> processes and reads Wisdom through its CLI.</p>
+
+  <!-- ============================================================ 1. COMPONENTS -->
+  <section>
+    <h2>1 · Processes, boundaries and connections</h2>
+    <p>Every listener binds 127.0.0.1. Seats are separate detached processes, so stopping the daemon leaves agents running; the next daemon reattaches from <code>seat.json</code>.</p>
+    <svg viewBox="0 0 1360 800" role="img" aria-label="Component diagram">
+      <defs>
+        <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
+      </defs>
+
+      <!-- machine boundary -->
+      <rect class="frame" x="10" y="10" width="1222" height="780" rx="14"/>
+      <text class="cap" x="26" y="34">DEVELOPER MACHINE · 127.0.0.1 ONLY</text>
+
+      <!-- state directory -->
+      <rect class="store" x="30" y="60" width="240" height="270" rx="10"/>
+      <text class="t" x="46" y="84">Fleet state on disk</text>
+      <text class="m" x="46" y="106">~/.wisdom-fleet/&lt;repo&gt;-&lt;hash&gt;/</text>
+      <text class="m" x="56" y="130">fleet.sqlite</text>
+      <text class="m" x="56" y="150">daemon.json · daemon.log</text>
+      <text class="m" x="56" y="170">worktrees/&lt;task&gt;-&lt;n&gt;/</text>
+      <text class="m" x="56" y="190">candidates/&lt;id&gt;/</text>
+      <text class="m" x="56" y="210">seats/&lt;attempt&gt;/</text>
+      <text class="m" x="72" y="230">seat.json  (port, token, pid)</text>
+      <text class="m" x="72" y="250">settings.json · mcp.json</text>
+      <text class="m" x="72" y="270">seat-config.json</text>
+      <text class="m" x="72" y="290">terminal.log</text>
+      <text class="l" x="46" y="316">nothing is written into your repo</text>
+
+      <!-- clients -->
+      <rect class="ext" x="30" y="392" width="240" height="88" rx="10"/>
+      <text class="t" x="46" y="416">Web board (browser)</text>
+      <text class="l" x="46" y="438">ui/app.js · xterm.js</text>
+      <text class="l" x="46" y="456">fetch + 2× EventSource</text>
+
+      <rect class="ext" x="30" y="498" width="240" height="78" rx="10"/>
+      <text class="t" x="46" y="522">fleet CLI</text>
+      <text class="m" x="46" y="543">bin/fleet.mjs → src/cli.ts</text>
+      <text class="l" x="46" y="562">port from daemon.json</text>
+
+      <!-- daemon -->
+      <rect class="proc" x="330" y="40" width="430" height="520" rx="12"/>
+      <text class="cap" x="346" y="64">FLEET DAEMON · node src/cli.ts daemon run</text>
+
+      <rect class="inner" x="350" y="78" width="390" height="54" rx="8"/>
+      <text class="t" x="364" y="100">seats.ts</text>
+      <text class="l" x="364" y="120">launchSeat (detached spawn) · SeatConnection (TCP client)</text>
+
+      <rect class="inner" x="350" y="146" width="390" height="112" rx="8"/>
+      <text class="t" x="364" y="168">fleet.ts · coordinator</text>
+      <text class="l" x="364" y="188">scheduler: maxParallel live attempts, FIFO queue</text>
+      <text class="l" x="364" y="206">attempt state driven by Claude hook events</text>
+      <text class="l" x="364" y="224">inbox (interactions) + long-poll waiters · message queue</text>
+      <text class="l" x="364" y="242">recover(): reattach live seats, else mark exited</text>
+
+      <rect class="inner" x="350" y="272" width="190" height="80" rx="8"/>
+      <text class="t" x="364" y="294">checks.ts · wisdom.ts</text>
+      <text class="l" x="364" y="314">staleCheck · claimsCheck</text>
+      <text class="l" x="364" y="332">parse glance / open text</text>
+
+      <rect class="inner" x="550" y="272" width="190" height="80" rx="8"/>
+      <text class="t" x="564" y="294">land.ts · git.ts</text>
+      <text class="l" x="564" y="314">candidate merge + check</text>
+      <text class="l" x="564" y="332">ff-only / update-ref CAS</text>
+
+      <rect class="store" x="350" y="366" width="390" height="66" rx="8"/>
+      <text class="t" x="364" y="388">fleet.sqlite · node:sqlite, WAL</text>
+      <text class="m" x="364" y="408">tasks attempts interactions messages</text>
+      <text class="m" x="364" y="424">reports events checks candidates settings</text>
+
+      <rect class="inner" x="350" y="446" width="390" height="98" rx="8"/>
+      <text class="t" x="364" y="468">server.ts · node:http :7480</text>
+      <text class="l" x="364" y="488">/api/*  operator: x-fleet-client header + local Origin</text>
+      <text class="l" x="364" y="506">/internal/*  seats: Bearer token (per-daemon secret)</text>
+      <text class="l" x="364" y="524">SSE: /api/events · /api/attempts/:id/terminal</text>
+
+      <!-- seats (stacked = N) -->
+      <rect class="ghost" x="846" y="56" width="380" height="450" rx="12"/>
+      <rect class="ghost" x="838" y="48" width="380" height="450" rx="12"/>
+      <rect class="seat" x="830" y="40" width="380" height="450" rx="12"/>
+      <text class="cap" x="846" y="64">SEAT × N · one per attempt · detached</text>
+
+      <rect class="inner" x="850" y="76" width="340" height="68" rx="8"/>
+      <text class="t" x="864" y="98">seat-host.ts  (tmux stand-in)</text>
+      <text class="l" x="864" y="117">TCP 127.0.0.1:&lt;random&gt; · NDJSON · token</text>
+      <text class="l" x="864" y="134">scrollback 512 KB · terminal.log</text>
+
+      <rect class="inner" x="850" y="156" width="340" height="38" rx="8"/>
+      <text class="t" x="864" y="180">node-pty → ConPTY</text>
+
+      <rect class="inner" x="850" y="206" width="340" height="96" rx="8"/>
+      <text class="t" x="864" y="228">claude.exe  · interactive, unmodified</text>
+      <text class="m" x="864" y="248">--session-id &lt;uuid&gt; | --resume &lt;uuid&gt;</text>
+      <text class="m" x="864" y="266">--settings --mcp-config</text>
+      <text class="m" x="864" y="284">--append-system-prompt · cwd=worktree</text>
+
+      <rect class="inner" x="850" y="314" width="340" height="50" rx="8"/>
+      <text class="t" x="864" y="335">hook.ts  · runs per hook event</text>
+      <text class="l" x="864" y="353">PermissionRequest blocks for your answer</text>
+
+      <rect class="inner" x="850" y="376" width="340" height="50" rx="8"/>
+      <text class="t" x="864" y="397">bridge.ts · MCP server, stdio JSON-RPC</text>
+      <text class="l" x="864" y="415">tools: ask_human (blocks) · report</text>
+
+      <rect class="inner" x="850" y="438" width="340" height="40" rx="8"/>
+      <text class="l" x="864" y="463">Wisdom hook.mjs (from your settings.local.json)</text>
+
+      <!-- model API, outside the machine -->
+      <rect class="ext" x="1248" y="222" width="104" height="62" rx="10"/>
+      <text class="t" x="1300" y="248" text-anchor="middle">Anthropic</text>
+      <text class="l" x="1300" y="267" text-anchor="middle">model API</text>
+
+      <!-- git -->
+      <rect class="store" x="330" y="600" width="430" height="150" rx="12"/>
+      <text class="t" x="346" y="624">git · your repository</text>
+      <text class="l" x="346" y="646">main checkout + one shared .git object store</text>
+      <text class="m" x="346" y="668">worktree per attempt · fleet/&lt;task&gt;-&lt;n&gt;</text>
+      <text class="m" x="346" y="688">candidate worktree · fleet/candidate-&lt;id&gt;</text>
+      <text class="l" x="346" y="710">target ← ff-only to the commit that was checked</text>
+      <text class="l" x="346" y="730">removal lists unmerged / dirty / ignored first</text>
+
+      <!-- wisdom -->
+      <rect class="store" x="830" y="600" width="380" height="150" rx="12"/>
+      <text class="t" x="846" y="624">Wisdom  (separate tool)</text>
+      <text class="m" x="846" y="646">&lt;repo&gt;/.wisdom/  append-only ledger</text>
+      <text class="l" x="846" y="668">records every seat session via its own hooks</text>
+      <text class="m" x="846" y="690">glance · open --from --at · --commit</text>
+      <text class="l" x="846" y="712">its own background service</text>
+      <text class="l" x="846" y="732">the fleet only reads it, never writes</text>
+
+      <!-- wires -->
+      <path class="w" d="M270,462 L350,462" marker-start="url(#a)" marker-end="url(#a)"/>
+      <path class="w" d="M270,532 L350,532" marker-end="url(#a)"/>
+      <path class="w" d="M740,105 L850,105" marker-start="url(#a)" marker-end="url(#a)"/>
+      <path class="w" d="M850,339 L795,339 L795,478 L740,478" marker-end="url(#a)"/>
+      <path class="w" d="M850,401 L810,401 L810,510 L740,510" marker-end="url(#a)"/>
+      <path class="w" d="M1030,478 L1030,600" marker-end="url(#a)"/>
+      <path class="w" d="M620,560 L620,600" marker-end="url(#a)"/>
+      <path class="w" d="M880,490 L880,575 L780,575 L780,640 L760,640" marker-end="url(#a)"/>
+      <path class="w" d="M450,560 L450,585 L305,585 L305,772 L1110,772 L1110,750" marker-end="url(#a)"/>
+      <path class="w dash" d="M1190,253 L1248,253" marker-end="url(#a)"/>
+
+      <!-- badges -->
+      <g class="badge"><circle cx="310" cy="462" r="10"/><text x="310" y="462">1</text></g>
+      <g class="badge"><circle cx="310" cy="532" r="10"/><text x="310" y="532">2</text></g>
+      <g class="badge"><circle cx="795" cy="105" r="10"/><text x="795" y="105">3</text></g>
+      <g class="badge"><circle cx="795" cy="405" r="10"/><text x="795" y="405">4</text></g>
+      <g class="badge"><circle cx="810" cy="455" r="10"/><text x="810" y="455">5</text></g>
+      <g class="badge"><circle cx="1030" cy="545" r="10"/><text x="1030" y="545">6</text></g>
+      <g class="badge"><circle cx="620" cy="580" r="10"/><text x="620" y="580">7</text></g>
+      <g class="badge"><circle cx="880" cy="535" r="10"/><text x="880" y="535">8</text></g>
+      <g class="badge"><circle cx="700" cy="772" r="10"/><text x="700" y="772">9</text></g>
+      <g class="badge"><circle cx="1219" cy="253" r="10"/><text x="1219" y="253">10</text></g>
+    </svg>
+
+    <table>
+      <tr><th></th><th>Connection</th><th>Transport and contract</th></tr>
+      <tr><td class="n"><span>1</span></td><td>Web board ↔ daemon</td><td>HTTP <code>/api/*</code> JSON; writes need <code>x-fleet-client: 1</code> and a local Origin (no CORS is ever granted). SSE <code>/api/events</code> (debounced change pings) and <code>/api/attempts/:id/terminal</code> (base64 PTY output; the daemon opens its own TCP connection to the seat per viewer). Keystrokes go back as <code>POST /api/attempts/:id/input</code>.</td></tr>
+      <tr><td class="n"><span>2</span></td><td>fleet CLI → daemon</td><td>Same <code>/api/*</code>; finds the port in <code>daemon.json</code>. <code>daemon stop</code> calls <code>/api/shutdown</code> and kills only the daemon pid, never its tree.</td></tr>
+      <tr><td class="n"><span>3</span></td><td>daemon ↔ seat host</td><td>Spawn detached (<code>windowsHide</code>), then TCP NDJSON with the token from <code>seat.json</code>: <code>hello · in · resize · kill</code> ⇄ <code>out · exit</code>. Scrollback replays on hello. On socket loss: 5 reconnect tries, then exited if the pid is gone.</td></tr>
+      <tr><td class="n"><span>4</span></td><td>hook.ts → daemon</td><td><code>POST /internal/hooks</code> with Bearer token (2.5 s timeout, exit 0 on failure so the agent never breaks). <code>PermissionRequest</code> opens an approval keyed by <code>tool_use_id</code> and long-polls <code>/internal/interactions/:id/wait</code>; prints the allow/deny decision, or nothing to hand the prompt back to the terminal.</td></tr>
+      <tr><td class="n"><span>5</span></td><td>bridge.ts → daemon</td><td>Started by Claude from <code>mcp.json</code>. <code>ask_human</code> opens a question and blocks on the same long-poll; <code>report</code> posts <code>/internal/reports</code>, which triggers verification.</td></tr>
+      <tr><td class="n"><span>6</span></td><td>Wisdom hook → ledger</td><td>Wisdom's own hook, merged into each seat's <code>--settings</code> from your <code>settings.local.json</code>, so worktree sessions land in the main repo's ledger under the fleet-chosen session ID.</td></tr>
+      <tr><td class="n"><span>7</span></td><td>daemon → git</td><td><code>execFile git</code>: worktree add/remove, diff through a temporary index (the attempt's index is untouched), commit, <code>merge --no-ff</code> on the candidate, then <code>merge --ff-only</code> or <code>update-ref new old</code>.</td></tr>
+      <tr><td class="n"><span>8</span></td><td>claude → worktree</td><td>The agent's cwd; it edits files only there. Trust comes from the main repo (Claude maps a linked worktree to its main worktree).</td></tr>
+      <tr><td class="n"><span>9</span></td><td>daemon → Wisdom CLI</td><td><code>execFile node …/@wisdomlayer/wisdom/dist/src/bin.js</code> (no shell): <code>glance &lt;session&gt;</code>, then <code>open tN --capture</code> per turn, following <code>limited · continue</code> pages with <code>--from/--at</code>. Plain text parsed into calls, patches and recording gaps.</td></tr>
+      <tr><td class="n"><span>10</span></td><td>claude → model API</td><td>Prompts and code leave the machine here, under the developer's own Claude login.</td></tr>
+    </table>
+    <div class="legend"><span><i style="background:var(--proc);border:1px solid var(--proc-s)"></i>fleet process</span><span><i style="background:var(--seat);border:1px solid var(--seat-s)"></i>seat process tree</span><span><i style="background:var(--store);border:1px solid var(--store-s)"></i>state / storage</span><span><i style="background:var(--ext);border:1px solid var(--ext-s)"></i>client or external</span></div>
+  </section>
+
+  <!-- ============================================================ 2. SEQUENCE -->
+  <section>
+    <h2>2 · One cycle: message → permission → report → verify</h2>
+    <p>Solid arrows are requests, dashed are returns or pushes. Wisdom's hook records each event in parallel (not drawn).</p>
+    <svg viewBox="0 0 1290 790" role="img" aria-label="Sequence diagram">
+      <defs>
+        <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
+      </defs>
+      <!-- heads -->
+      <g>
+        <rect class="ext" x="20" y="14" width="120" height="40" rx="8"/><text class="t" x="80" y="39" text-anchor="middle">Board / you</text>
+        <rect class="proc" x="210" y="14" width="120" height="40" rx="8"/><text class="t" x="270" y="39" text-anchor="middle">Daemon</text>
+        <rect class="seat" x="400" y="14" width="120" height="40" rx="8"/><text class="t" x="460" y="39" text-anchor="middle">Seat host</text>
+        <rect class="seat" x="590" y="14" width="120" height="40" rx="8"/><text class="t" x="650" y="39" text-anchor="middle">claude</text>
+        <rect class="seat" x="780" y="14" width="120" height="40" rx="8"/><text class="t" x="840" y="39" text-anchor="middle">hook.ts</text>
+        <rect class="seat" x="950" y="14" width="120" height="40" rx="8"/><text class="t" x="1010" y="39" text-anchor="middle">bridge.ts</text>
+        <rect class="store" x="1130" y="14" width="120" height="40" rx="8"/><text class="t" x="1190" y="39" text-anchor="middle">Wisdom</text>
+      </g>
+      <line class="life" x1="80" y1="54" x2="80" y2="770"/>
+      <line class="life" x1="270" y1="54" x2="270" y2="770"/>
+      <line class="life" x1="460" y1="54" x2="460" y2="770"/>
+      <line class="life" x1="650" y1="54" x2="650" y2="770"/>
+      <line class="life" x1="840" y1="54" x2="840" y2="770"/>
+      <line class="life" x1="1010" y1="54" x2="1010" y2="770"/>
+      <line class="life" x1="1190" y1="54" x2="1190" y2="770"/>
+
+      <!-- rows: y = 92 + 38*i -->
+      <path class="w" d="M80,92 L268,92" marker-end="url(#s)"/><text class="l" x="175" y="85" text-anchor="middle">POST …/message → saved: pending</text>
+
+      <path class="w" d="M270,122 L310,122 L310,140 L272,140" marker-end="url(#s)"/><text class="l" x="318" y="135">tick (500 ms): idle, no open asks, output quiet 1.2 s</text>
+
+      <path class="w" d="M270,172 L458,172" marker-end="url(#s)"/><text class="l" x="365" y="165" text-anchor="middle">in: lead-in + paste + Enter · sent</text>
+
+      <path class="w" d="M460,206 L648,206" marker-end="url(#s)"/><text class="l" x="555" y="199" text-anchor="middle">PTY write</text>
+
+      <path class="w" d="M650,240 L838,240" marker-end="url(#s)"/><text class="l" x="745" y="233" text-anchor="middle">UserPromptSubmit</text>
+
+      <path class="w" d="M840,274 L272,274" marker-end="url(#s)"/><text class="l" x="556" y="267" text-anchor="middle">POST /internal/hooks → text matches: accepted · attempt working</text>
+
+      <path class="w" d="M650,312 L838,312" marker-end="url(#s)"/><text class="l" x="745" y="305" text-anchor="middle">PermissionRequest</text>
+
+      <path class="w" d="M840,346 L272,346" marker-end="url(#s)"/><text class="l" x="556" y="339" text-anchor="middle">open approval (dedupe by tool_use_id) · long-poll /wait</text>
+
+      <path class="w dash" d="M270,380 L82,380" marker-end="url(#s)"/><text class="l" x="175" y="373" text-anchor="middle">SSE change → Needs you</text>
+
+      <path class="w" d="M80,414 L268,414" marker-end="url(#s)"/><text class="l" x="175" y="407" text-anchor="middle">answer {allow: true}</text>
+
+      <path class="w dash" d="M270,448 L838,448" marker-end="url(#s)"/><text class="l" x="556" y="441" text-anchor="middle">wait returns resolved (refused if the attempt is no longer live)</text>
+
+      <path class="w dash" d="M840,482 L652,482" marker-end="url(#s)"/><text class="l" x="745" y="475" text-anchor="middle">stdout: decision allow</text>
+
+      <path class="w" d="M650,520 L1008,520" marker-end="url(#s)"/><text class="l" x="830" y="513" text-anchor="middle">MCP tools/call report {criteria, checks_run}</text>
+
+      <path class="w" d="M1010,554 L272,554" marker-end="url(#s)"/><text class="l" x="640" y="547" text-anchor="middle">POST /internal/reports</text>
+
+      <path class="w" d="M270,592 L1188,592" marker-end="url(#s)"/><text class="l" x="730" y="585" text-anchor="middle">execFile: glance &lt;session&gt;, open tN --capture … (paged)</text>
+
+      <path class="w dash" d="M1190,626 L272,626" marker-end="url(#s)"/><text class="l" x="730" y="619" text-anchor="middle">ledger text → staleCheck + claimsCheck → stored per revision</text>
+
+      <path class="w" d="M650,664 L838,664" marker-end="url(#s)"/><text class="l" x="745" y="657" text-anchor="middle">Stop</text>
+
+      <path class="w" d="M840,698 L272,698" marker-end="url(#s)"/><text class="l" x="556" y="691" text-anchor="middle">attempt idle → next pending message is typed</text>
+
+      <text class="note" x="80" y="750">If UserPromptSubmit never confirms a typed message within 45 s it becomes uncertain and is never retyped (no duplicate paid turns).</text>
+    </svg>
+  </section>
+
+  <!-- ============================================================ 3. STATES -->
+  <section>
+    <h2>3 · State the coordinator enforces</h2>
+    <p>Stored in <code>fleet.sqlite</code>. Only live attempts count toward <code>maxParallel</code>; an answer is accepted only while its attempt is live and the interaction is still open.</p>
+    <svg viewBox="0 0 1290 520" role="img" aria-label="State machines">
+      <defs>
+        <marker id="z" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
+      </defs>
+
+      <!-- ATTEMPT -->
+      <text class="cap" x="20" y="20">ATTEMPT</text>
+      <path class="w dash" d="M845,58 L845,40 L105,40 L105,98" marker-end="url(#z)"/>
+      <text class="l" x="475" y="34" text-anchor="middle">resume from exited or stopped: relaunch with --resume &lt;same session id&gt; in the same worktree</text>
+      <rect class="frame" x="20" y="54" width="620" height="136" rx="12"/>
+      <text class="l" x="36" y="208">live: counts toward maxParallel, can type and ask</text>
+      <rect class="proc" x="40" y="100" width="130" height="40" rx="8"/><text class="t" x="105" y="125" text-anchor="middle">starting</text>
+      <rect class="proc" x="270" y="100" width="130" height="40" rx="8"/><text class="t" x="335" y="125" text-anchor="middle">idle</text>
+      <rect class="proc" x="500" y="100" width="130" height="40" rx="8"/><text class="t" x="565" y="125" text-anchor="middle">working</text>
+      <path class="w" d="M170,120 L268,120" marker-end="url(#z)"/><text class="l" x="219" y="112" text-anchor="middle">SessionStart</text>
+      <path class="w" d="M400,110 L498,110" marker-end="url(#z)"/><text class="l" x="449" y="92" text-anchor="middle">UserPromptSubmit</text>
+      <path class="w" d="M498,130 L402,130" marker-end="url(#z)"/><text class="l" x="449" y="154" text-anchor="middle">Stop</text>
+
+      <rect class="ext" x="760" y="58" width="170" height="34" rx="8"/><text class="t" x="845" y="80" text-anchor="middle">exited</text>
+      <rect class="ext" x="760" y="108" width="170" height="34" rx="8"/><text class="t" x="845" y="130" text-anchor="middle">stopped</text>
+      <rect class="ext" x="760" y="158" width="170" height="34" rx="8"/><text class="t" x="845" y="180" text-anchor="middle">superseded</text>
+      <path class="w" d="M640,75 L758,75" marker-end="url(#z)"/><text class="l" x="700" y="68" text-anchor="middle">process ended</text>
+      <path class="w" d="M640,125 L758,125" marker-end="url(#z)"/><text class="l" x="700" y="118" text-anchor="middle">fleet stop</text>
+      <path class="w" d="M640,175 L758,175" marker-end="url(#z)"/><text class="l" x="700" y="168" text-anchor="middle">retry</text>
+      <text class="note" x="950" y="80">seat gone; diff kept in the worktree</text>
+      <text class="note" x="950" y="130">killed on purpose; open asks cancelled</text>
+      <text class="note" x="950" y="180">a new attempt took over the task</text>
+
+      <!-- MESSAGE -->
+      <text class="cap" x="20" y="262">MESSAGE</text>
+      <path class="w" d="M335,284 L335,270 L845,270 L845,282" marker-end="url(#z)"/>
+      <text class="l" x="590" y="263" text-anchor="middle">45 s without confirmation, or the seat exits</text>
+      <rect class="proc" x="40" y="284" width="130" height="36" rx="8"/><text class="t" x="105" y="307" text-anchor="middle">pending</text>
+      <rect class="proc" x="270" y="284" width="130" height="36" rx="8"/><text class="t" x="335" y="307" text-anchor="middle">sent</text>
+      <rect class="store" x="500" y="284" width="130" height="36" rx="8"/><text class="t" x="565" y="307" text-anchor="middle">accepted</text>
+      <rect class="ext" x="760" y="284" width="170" height="36" rx="8"/><text class="t" x="845" y="307" text-anchor="middle">uncertain</text>
+      <rect class="ext" x="270" y="346" width="130" height="34" rx="8"/><text class="t" x="335" y="368" text-anchor="middle">cancelled</text>
+      <path class="w" d="M170,302 L268,302" marker-end="url(#z)"/><text class="l" x="219" y="296" text-anchor="middle">typed</text>
+      <path class="w" d="M400,302 L498,302" marker-end="url(#z)"/><text class="l" x="449" y="296" text-anchor="middle">confirmed</text>
+      <path class="w" d="M105,320 L105,363 L268,363" marker-end="url(#z)"/><text class="l" x="116" y="356">stopped</text>
+      <text class="note" x="950" y="307">shown to you; never retyped automatically</text>
+      <text class="note" x="500" y="340">confirmed = Claude's UserPromptSubmit carries the same text</text>
+
+      <!-- INTERACTION -->
+      <text class="cap" x="20" y="420">INTERACTION</text>
+      <rect class="proc" x="40" y="434" width="130" height="36" rx="8"/><text class="t" x="105" y="457" text-anchor="middle">open</text>
+      <rect class="store" x="500" y="434" width="130" height="36" rx="8"/><text class="t" x="565" y="457" text-anchor="middle">resolved</text>
+      <rect class="ext" x="760" y="434" width="170" height="36" rx="8"/><text class="t" x="845" y="457" text-anchor="middle">cancelled</text>
+      <path class="w" d="M170,452 L498,452" marker-end="url(#z)"/><text class="l" x="334" y="445" text-anchor="middle">your answer · tool ran in the terminal · turn ended</text>
+      <path class="w" d="M105,470 L105,494 L845,494 L845,472" marker-end="url(#z)"/>
+      <text class="l" x="475" y="512" text-anchor="middle">its attempt stopped, exited or was superseded: an old approval can never authorize a retry</text>
+      <text class="note" x="950" y="457">deduped by (attempt, kind, tool_use_id)</text>
+    </svg>
+  </section>
+</main>
+</body>
+</html>

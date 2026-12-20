@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wisdom Fleet · how agents share context</title>
+<style>
+  :root {
+    --bg: #f4f3ef; --card: #fff; --ink: #1c1c1f; --muted: #66666d; --edge: #e2e0d9; --chip: #efede8;
+    --a: #3555c9; --a-soft: #e9eefc; --b: #b4540a; --b-soft: #fbeee0; --good: #1f7a4a; --good-soft: #e3f3ea;
+    --warn-soft: #fff6ec; --warn-edge: #e9b98a; --screen: #fafaf8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --card: #1c1c20; --ink: #ececef; --muted: #a0a0a8; --edge: #2e2e34; --chip: #2a2a2f;
+      --a: #8ea4ff; --a-soft: #1f2540; --b: #f0a868; --b-soft: #33240f; --good: #6fd19c; --good-soft: #15291e;
+      --warn-soft: #2b2116; --warn-edge: #6b4a26; --screen: #18181b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1120px; margin: 0 auto; padding: 36px 24px 70px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  .lede { font-size: 17px; color: var(--muted); margin: 0 0 8px; max-width: 760px; }
+  .status { display: inline-block; font-size: 12.5px; padding: 3px 10px; border-radius: 99px; background: var(--warn-soft); border: 1px solid var(--warn-edge); margin: 6px 0 26px; }
+  section { background: var(--card); border: 1px solid var(--edge); border-radius: 16px; padding: 24px 26px; margin-bottom: 22px; }
+  h2 { font-size: 18px; margin: 0 0 6px; }
+  .step { display: inline-block; width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: var(--card); text-align: center; line-height: 26px; font-size: 13px; font-weight: 700; margin-right: 8px; }
+  p { margin: 0 0 12px; }
+  .muted { color: var(--muted); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  /* the idea */
+  .idea { display: grid; grid-template-columns: 1fr 60px 1fr 60px 1fr; align-items: center; gap: 0; margin-top: 10px; }
+  .idea .node { border: 1px solid var(--edge); border-radius: 12px; padding: 14px; background: var(--screen); text-align: center; }
+  .idea .node b { display: block; font-size: 15px; }
+  .idea .node span { font-size: 13px; color: var(--muted); }
+  .idea .arr { text-align: center; color: var(--muted); font-size: 22px; }
+  .idea .node.a { border-color: var(--a); } .idea .node.b { border-color: var(--b); }
+  .idea .node.w { border-color: var(--good); }
+  /* compare */
+  .cmp { border-radius: 12px; padding: 14px 16px; border: 1px solid var(--edge); }
+  .cmp h3 { margin: 0 0 8px; font-size: 14.5px; }
+  .cmp ul { margin: 0; padding-left: 18px; } .cmp li { margin: 4px 0; font-size: 14px; }
+  .cmp.bad { background: var(--screen); } .cmp.good { background: var(--good-soft); border-color: transparent; }
+  /* mock screens */
+  .screen { border: 1px solid var(--edge); border-radius: 12px; background: var(--screen); overflow: hidden; font-size: 13.5px; }
+  .bar { display: flex; gap: 6px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--edge); font-size: 12px; color: var(--muted); }
+  .bar i { width: 9px; height: 9px; border-radius: 50%; background: var(--edge); display: inline-block; }
+  .body { padding: 12px; }
+  .card { background: var(--card); border: 1px solid var(--edge); border-radius: 10px; padding: 9px 11px; margin-bottom: 8px; }
+  .card .t { font-weight: 650; }
+  .card .s { color: var(--muted); font-size: 12.5px; }
+  .chip { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 99px; background: var(--chip); margin: 4px 4px 0 0; }
+  .chip.a { background: var(--a-soft); color: var(--a); } .chip.b { background: var(--b-soft); color: var(--b); } .chip.g { background: var(--good-soft); color: var(--good); }
+  .dotA, .dotB { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .dotA { background: var(--a); } .dotB { background: var(--b); }
+  .tabs { display: flex; gap: 14px; border-bottom: 1px solid var(--edge); padding: 0 12px; font-size: 13px; color: var(--muted); }
+  .tabs span { padding: 8px 0; } .tabs span.on { color: var(--ink); border-bottom: 2px solid var(--a); font-weight: 600; }
+  .row { display: flex; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px solid var(--edge); }
+  .row:last-child { border-bottom: 0; }
+  .row .when { width: 54px; flex: none; color: var(--muted); font-size: 12px; padding-top: 2px; }
+  .quote { border-left: 3px solid var(--a); padding: 4px 10px; margin: 6px 0 2px; background: var(--a-soft); border-radius: 0 6px 6px 0; font-size: 13px; }
+  .cite { font: 12px ui-monospace, Consolas, monospace; color: var(--muted); }
+  .ask { border: 1px solid var(--warn-edge); background: var(--warn-soft); border-radius: 10px; padding: 10px 12px; }
+  .btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .btn { font-size: 12.5px; padding: 4px 10px; border-radius: 7px; border: 1px solid var(--edge); background: var(--card); }
+  .btn.p { background: var(--a); border-color: var(--a); color: #fff; }
+  .handoff { border: 1px dashed var(--a); border-radius: 10px; padding: 10px 12px; background: var(--card); }
+  .handoff h4 { margin: 0 0 6px; font-size: 13.5px; }
+  .handoff ul { margin: 0; padding-left: 18px; font-size: 13px; } .handoff li { margin: 3px 0; }
+  .what { font-size: 14px; }
+  .what b { display: block; margin-bottom: 2px; }
+  .what p { color: var(--muted); font-size: 14px; }
+  .set { display: flex; justify-content: space-between; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--edge); font-size: 13.5px; }
+  .set:last-child { border-bottom: 0; }
+  .seg { display: inline-flex; border: 1px solid var(--edge); border-radius: 8px; overflow: hidden; font-size: 12px; }
+  .seg span { padding: 3px 9px; } .seg span.on { background: var(--a); color: #fff; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td, th { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--edge); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .ok { color: var(--good); font-weight: 600; } .no { color: var(--b); font-weight: 600; }
+  /* today */
+  .part { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 700; margin: 34px 0 10px; }
+  .lanes { display: grid; grid-template-columns: 150px 1fr 1fr 1fr 1fr; border: 1px solid var(--edge); border-radius: 12px; overflow: hidden; font-size: 13px; margin-top: 12px; }
+  .lanes > div { padding: 10px 12px; border-bottom: 1px solid var(--edge); border-right: 1px solid var(--edge); background: var(--screen); }
+  .lanes > div:nth-child(5n) { border-right: 0; }
+  .lanes > div.h { background: var(--card); font-weight: 650; font-size: 12.5px; }
+  .lanes > div.who { background: var(--card); font-weight: 650; }
+  .lanes > div.last { border-bottom: 0; }
+  .lanes .x { color: var(--b); } .lanes .y { color: var(--good); }
+  .wall { border-left: 3px dashed var(--b); }
+  .today { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--screen); border: 1px solid var(--edge); font-size: 13.5px; }
+  .today b { display: inline; color: var(--b); }
+  .today p { color: var(--ink); margin: 0; }
+  .term { font: 12px/1.5 ui-monospace, Consolas, monospace; background: var(--card); border: 1px solid var(--edge); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; margin: 6px 0; }
+  .badge { display: inline-block; font-size: 11.5px; padding: 1px 8px; border-radius: 99px; background: var(--b-soft); color: var(--b); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>How agents share context in Wisdom Fleet</h1>
+  <p class="lede">Today every agent works alone: Wisdom records them all, but only the fleet reads that record, to check each agent's report. The proposal: let an agent look up exactly what it needs from another agent's record, such as a decision, a change or a test result. You'd see every lookup and decide how far agents may look.</p>
+  <span class="status">Part 1 shows how the fleet works today. Part 2 is a design proposal and isn't built yet.</span>
+
+  <div class="part">Part 1 · How it works today</div>
+
+  <section>
+    <h2>Each agent works alone. Only the fleet reads Wisdom.</h2>
+    <p class="muted">Wisdom records every agent's session. The agents themselves can't read that record. The fleet reads it only after an agent reports, to check whether the agent's claims hold up.</p>
+    <div class="lanes">
+      <div class="h"></div><div class="h">1 · Start</div><div class="h">2 · Work</div><div class="h">3 · Report</div><div class="h">4 · Land</div>
+      <div class="who"><span class="dotA"></span>Agent A</div>
+      <div>Own worktree and branch. Gets the task text, criteria, and "several agents work in parallel"</div>
+      <div>Edits user.js: <code>name</code> → <code>displayName</code></div>
+      <div>Calls <i>report</i>: criteria, files, the tests it ran</div>
+      <div class="wall" style="grid-row: span 2">Both branches are merged into a candidate. <span class="x">Only now does the clash show: a merge conflict or a failing check.</span> <code>main</code> stays untouched.</div>
+      <div class="who"><span class="dotB"></span>Agent B</div>
+      <div>Own worktree. <span class="x">Doesn't know who A is or what A is doing</span></div>
+      <div>Writes greet.js using <code>u.name</code>. <span class="x">Can't see A's rename</span></div>
+      <div>Calls <i>report</i>, with its own tests passing</div>
+      <div class="who last">Wisdom</div>
+      <div class="last">Starts recording both sessions (hooks in each agent's settings)</div>
+      <div class="last">Records every call and every file change, separately for A and B</div>
+      <div class="last"><span class="y">The fleet reads it:</span> were tests run after the last edit? Do the claims match the evidence?</div>
+      <div class="last">Traces each line of the landed commit to the step that wrote it</div>
+    </div>
+    <p class="muted" style="margin-top:12px">Why agents can't read Wisdom: their worktrees sit outside the repo, so running <code>wisdom glance</code> there replies "not inside a Wisdom project". And their instructions never mention other agents' sessions.</p>
+  </section>
+
+  <section>
+    <h2>What you see today</h2>
+    <div class="grid2">
+      <div class="screen">
+        <div class="bar"><i></i><i></i><i></i>&nbsp; Board · Ready for review</div>
+        <div class="body">
+          <div class="card"><div class="t"><span class="dotA"></span>Rename user field</div><div class="s">Reported · tests after last edit ✓ · claims supported</div></div>
+          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Reported · tests after last edit ✓ · claims supported</div></div>
+          <div class="s muted" style="margin:6px 0 4px">No link between the cards; each looks fine on its own.</div>
+          <div class="ask"><b>Land both</b> <span class="badge">failed</span>
+            <div class="term">candidate: merge A + B onto main
+npm test  ✗  greet.js: u.name is undefined
+main unchanged</div></div>
+        </div>
+      </div>
+      <div class="what">
+        <b>Where overlap shows up</b>
+        <p>Only when you land, as a conflict or a failing check on the combined code. The fleet keeps <code>main</code> safe, but by then B's work is already built on the old field.</p>
+        <b>How you pass context today</b>
+        <p>By hand. You read A's diff, then type a message to B in its composer: "A renamed name to displayName, use that." The fleet types it into B's terminal.</p>
+        <b>What a retry knows</b>
+        <p>It starts a new session in the same worktree. It gets the original task plus one line: "This is a retry of an earlier attempt. Check the worktree's current state before you change anything." It sees the files, not the last attempt's conversation or your corrections.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="part">Part 2 · Proposed: agents share context through Wisdom</div>
+
+  <!-- THE IDEA -->
+  <section>
+    <h2>The idea in one picture</h2>
+    <p class="muted">Wisdom already records every agent's session: what it was asked, what it ran, what it changed. The fleet turns that record into something agents can ask questions of.</p>
+    <div class="idea">
+      <div class="node a"><b><span class="dotA"></span>Agent A</b><span>renames <code>name</code> → <code>displayName</code></span></div>
+      <div class="arr">→</div>
+      <div class="node w"><b>Wisdom record</b><span>A's request, edits, tests, your corrections</span></div>
+      <div class="arr">→</div>
+      <div class="node b"><b><span class="dotB"></span>Agent B</b><span>asks "what changed in user.js, and why?"</span></div>
+    </div>
+    <p class="muted" style="margin-top:12px">B gets a short, cited answer ("A renamed the field in turn 2, because you asked for displayName everywhere"), not A's whole conversation.</p>
+    <div class="grid2" style="margin-top:16px">
+      <div class="cmp bad"><h3>Today, without context sharing</h3><ul>
+        <li>B keeps using the old field; it breaks only when you combine the results</li>
+        <li>You relay information between agents by hand</li>
+        <li>A retry starts blind and repeats rejected ideas</li>
+      </ul></div>
+      <div class="cmp good"><h3>With context sharing</h3><ul>
+        <li>B learns about A's change before it writes code that depends on it</li>
+        <li>Agents look things up themselves; you stay in control of what they can see</li>
+        <li>A retry starts from the last attempt's decisions and your corrections</li>
+      </ul></div>
+    </div>
+  </section>
+
+  <!-- MOMENT 1 -->
+  <section>
+    <h2><span class="step">1</span>You see when agents overlap</h2>
+    <div class="grid2">
+      <div class="screen">
+        <div class="bar"><i></i><i></i><i></i>&nbsp; Board</div>
+        <div class="body">
+          <div class="card"><div class="t"><span class="dotA"></span>Rename user field</div><div class="s">Edit user.js · 20s</div>
+            <span class="chip">working</span><span class="chip b">B depends on this</span></div>
+          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Read A's change to user.js · 5s</div>
+            <span class="chip">working</span><span class="chip a">uses A's work</span></div>
+        </div>
+      </div>
+      <div class="what">
+        <b>What happens</b>
+        <p>Wisdom shows which files each agent has touched. When two tasks touch the same file, the fleet links their cards and tells both agents.</p>
+        <b>What you see</b>
+        <p>A link between the two cards: "uses A's work" on one, "B depends on this" on the other. Click either one to see exactly what was shared.</p>
+        <div class="today"><p><b>Today:</b> no link. Both cards look fine until the combined code fails at landing.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MOMENT 2 -->
+  <section>
+    <h2><span class="step">2</span>An agent looks up another agent's work</h2>
+    <div class="grid2">
+      <div class="screen">
+        <div class="bar"><i></i><i></i><i></i>&nbsp; Add greeting · <b style="color:var(--ink)">Context</b> tab</div>
+        <div class="tabs"><span>Terminal</span><span>Diff</span><span>Evidence</span><span class="on">Context</span></div>
+        <div class="body">
+          <div class="row"><div class="when">10:42</div><div><b>Asked about A's work</b>
+            <div class="muted" style="font-size:13px">"What changed in user.js, and why?"</div>
+            <div class="quote">Renamed <code>name</code> to <code>displayName</code> in user.js. You asked for displayName everywhere (turn 2).</div>
+            <div class="cite">from <span class="dotA"></span>Rename user field · t2/c3 · open ↗</div></div></div>
+          <div class="row"><div class="when">10:43</div><div><b>Changed its plan</b>
+            <div class="muted" style="font-size:13px">greet.js now reads <code>u.displayName</code></div></div></div>
+        </div>
+      </div>
+      <div class="what">
+        <b>What happens</b>
+        <p>B uses a fleet tool to ask its question. The fleet finds the answer in Wisdom's record of A's session and returns the relevant part with its position (turn 2, call 3).</p>
+        <b>What you see</b>
+        <p>A new <b style="display:inline">Context</b> tab on each task: everything the agent read from others, with a link to the original step. Nothing is shared out of view.</p>
+        <b>Why it's better than copying chats</b>
+        <p>It's short, it can be traced to its source, and it leaves out the rest of A's conversation.</p>
+        <div class="today"><p><b>Today:</b> no Context tab, and agents have no lookup tool. You read A's diff and type the summary to B yourself.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MOMENT 3 -->
+  <section>
+    <h2><span class="step">3</span>A retry starts where the last attempt left off</h2>
+    <div class="grid2">
+      <div class="screen">
+        <div class="bar"><i></i><i></i><i></i>&nbsp; Checkout flow · Retry</div>
+        <div class="body">
+          <div class="handoff">
+            <h4>Context for attempt 2 <span class="muted" style="font-weight:400">· from attempt 1's record</span></h4>
+            <ul>
+              <li><b>Your correction:</b> drop guest checkout <span class="cite">t4</span></li>
+              <li><b>Decided:</b> keep the payment form in one step <span class="cite">t2</span></li>
+              <li><b>Tried and failed:</b> Stripe test keys missing <span class="cite">t3/c5</span></li>
+              <li><b>Still open:</b> tax rounding for EUR</li>
+            </ul>
+            <div class="btns"><span class="btn">Edit</span><span class="btn">Leave out</span><span class="btn p">Start attempt 2 with this</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="what">
+        <b>What happens</b>
+        <p>When you retry or replace an agent, the fleet reads the last attempt's record. It drafts a short brief from what you corrected, what was decided, what failed and what's still open.</p>
+        <b>What you see</b>
+        <p>The brief before the new agent starts. You can edit it or drop lines. Each line links to where it happened, so you can check it.</p>
+        <div class="today"><p><b>Today:</b> a retry gets the original task plus "check the worktree's current state". Your corrections from the last attempt are lost.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MOMENT 4 -->
+  <section>
+    <h2><span class="step">4</span>You decide how far agents may look</h2>
+    <div class="grid2">
+      <div class="screen">
+        <div class="bar"><i></i><i></i><i></i>&nbsp; Settings · Context sharing</div>
+        <div class="body">
+          <div class="set"><span>Agents can read</span><span class="seg"><span>Nothing</span><span class="on">This fleet</span><span>Whole repo history</span></span></div>
+          <div class="set"><span>Tell agents about overlapping files</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
+          <div class="set"><span>Ask me before an agent reads another's work</span><span class="seg"><span class="on">No</span><span>Yes</span></span></div>
+          <div class="set"><span>Brief retries from the last attempt</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
+          <div style="margin-top:10px" class="ask"><b>Add greeting wants to read Rename user field's work</b>
+            <div class="muted" style="font-size:12.5px">"What changed in user.js, and why?"</div>
+            <div class="btns"><span class="btn p">Allow</span><span class="btn">Allow for this fleet</span><span class="btn">Deny</span></div></div>
+        </div>
+      </div>
+      <div class="what">
+        <b>The controls</b>
+        <p><b style="display:inline">Scope:</b> agents can read only the tasks running now, or also past sessions in this repo, or nothing.</p>
+        <p><b style="display:inline">Ask first:</b> with this on, every lookup appears in <b style="display:inline">Needs you</b> (shown below the settings), and nothing is read until you allow it.</p>
+        <p><b style="display:inline">Always visible:</b> every lookup is listed in the Context tab, so sharing never happens without a record.</p>
+        <div class="today"><p><b>Today:</b> nothing to set, because agents can't read anything outside their own worktree.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- WHAT IT IS / ISN'T -->
+  <section>
+    <h2>What it is, and what it isn't</h2>
+    <table>
+      <tr><th>It is</th><th>It isn't</th></tr>
+      <tr><td><span class="ok">✓</span> Agents looking up specific, cited facts from Wisdom's record</td><td><span class="no">✗</span> Pasting one agent's whole chat into another</td></tr>
+      <tr><td><span class="ok">✓</span> Agents can read each other's work, never change it</td><td><span class="no">✗</span> Agents editing each other's worktrees</td></tr>
+      <tr><td><span class="ok">✓</span> Visible to you in every case, with its source</td><td><span class="no">✗</span> Hidden agent-to-agent chatter</td></tr>
+      <tr><td><span class="ok">✓</span> Limited by the scope you choose</td><td><span class="no">✗</span> Unlimited access to all your history</td></tr>
+    </table>
+    <p class="muted" style="margin-top:14px">Two choices for you before building: the default scope (this fleet only, or whole repo history), and whether lookups need your approval by default.</p>
+  </section>
+</main>
+</body>
+</html>

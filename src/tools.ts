@@ -1,0 +1,148 @@
+// The fleet's MCP tools, by role. Kept free of other imports: the MCP bridge loads it in every seat.
+//
+// A worker gets two tools: ask_human and report. The lead gets the tools to run the fleet:
+// it is the only agent that can start, stop or message workers, so workers never talk to
+// each other directly.
+
+export const ASK_HUMAN = {
+  name: "ask_human",
+  description:
+    "Ask the developer a question and wait for the answer. Use it when you are blocked on a decision " +
+    "that is theirs to make. If the fleet has a lead, it sees the question first and may answer it. " +
+    "Other agents keep running while you wait.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      question: { type: "string", description: "The question, standing on its own." },
+      options: { type: "array", items: { type: "string" }, description: "Optional suggested answers." },
+    },
+    required: ["question"],
+  },
+};
+
+export const REPORT = {
+  name: "report",
+  description:
+    "Report your result when you believe the task is finished. List every acceptance criterion with " +
+    "your honest status. The fleet checks your report against the recorded evidence, so do not claim " +
+    "a criterion is done unless you did it, and say which checks you ran after your last edit.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      summary: { type: "string" },
+      criteria: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            criterion: { type: "string" },
+            status: { type: "string", enum: ["done", "partial", "not_done"] },
+            evidence: { type: "string", description: "Files, commands or results that show it." },
+          },
+          required: ["criterion", "status"],
+        },
+      },
+      checks_run: { type: "array", items: { type: "string" }, description: "Commands you ran to check the work." },
+    },
+    required: ["summary", "criteria"],
+  },
+};
+
+const task = { type: "string", description: "Task id (or its first characters)." };
+
+export const LEAD_TOOLS = [
+  {
+    name: "fleet_status",
+    description: "The whole fleet now: every task with its harness, state, last activity, open requests, report and check verdicts, and landing candidates.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "create_task",
+    description:
+      "Create a task for a new worker. It starts in its own git worktree when a slot is free. One clear outcome per task, " +
+      "with acceptance criteria that can be checked. harness: claude, codex or pi (default: the fleet's default).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "What the worker should do, standing on its own: the worker sees nothing else." },
+        title: { type: "string" },
+        criteria: { type: "array", items: { type: "string" }, description: "Acceptance criteria, each checkable." },
+        harness: { type: "string", enum: ["claude", "codex", "pi"] },
+        model: { type: "string", description: "Optional model for this worker." },
+        start: { type: "boolean", description: "false holds the task until control_task start. Default true." },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "control_task",
+    description:
+      "Start, stop, resume or retry a worker. stop ends its agent and keeps its worktree. retry starts a new attempt in the same " +
+      "worktree; retry_fresh starts from the task's base commit in a new one. archive hides a task and deletes nothing.",
+    inputSchema: {
+      type: "object",
+      properties: { task, action: { type: "string", enum: ["start", "stop", "resume", "retry", "retry_fresh", "archive"] } },
+      required: ["task", "action"],
+    },
+  },
+  {
+    name: "message_worker",
+    description: "Send a message to a worker. It is saved, then typed into the worker's session when it is ready. Say where facts come from (task id and turn).",
+    inputSchema: { type: "object", properties: { task, text: { type: "string" } }, required: ["task", "text"] },
+  },
+  {
+    name: "read_worker",
+    description:
+      "Read a worker's recorded session from Wisdom. Without position: the session's shape and every turn (inputs, tool calls, " +
+      "failures, changed files). With position: one turn in full (\"t3\"), one call (\"t3/c2\") or a subagent (\"a1\").",
+    inputSchema: { type: "object", properties: { task, position: { type: "string" } }, required: ["task"] },
+  },
+  {
+    name: "worker_result",
+    description:
+      "A worker's report and the fleet's checks of it against the recording: did tests run after the last edit, does each " +
+      "claimed criterion match the evidence, which files changed, later instructions it may have missed.",
+    inputSchema: { type: "object", properties: { task, verify: { type: "boolean", description: "Run the checks again first." } }, required: ["task"] },
+  },
+  {
+    name: "worker_diff",
+    description: "The worker's full diff against its task's base commit, new files included (truncated when long).",
+    inputSchema: { type: "object", properties: { task }, required: ["task"] },
+  },
+  {
+    name: "answer_worker",
+    description:
+      "Answer a worker's open request by its id (from a notice or fleet_status). A question takes answer. A permission request " +
+      "takes allow (true or false), only when the developer has let the lead answer permissions.",
+    inputSchema: {
+      type: "object",
+      properties: { request: { type: "string" }, answer: { type: "string" }, allow: { type: "boolean" }, message: { type: "string", description: "Why, for a denial." } },
+      required: ["request"],
+    },
+  },
+  {
+    name: "prepare_landing",
+    description:
+      "Combine finished tasks on a candidate branch and run the check on that exact commit. Nothing reaches the target branch: " +
+      "the developer approves the candidate. Returns the candidate's state and the check's result.",
+    inputSchema: {
+      type: "object",
+      properties: { tasks: { type: "array", items: task }, check: { type: "string", description: "Check command; default: the fleet's." } },
+      required: ["tasks"],
+    },
+  },
+  {
+    name: "worker_persona",
+    description:
+      "What shapes a worker's decisions: the instructions, memory, skills, settings, hooks and MCP servers its harness loaded, " +
+      "what the fleet added at launch, and what changed since (for example memory it wrote).",
+    inputSchema: { type: "object", properties: { task }, required: ["task"] },
+  },
+  ASK_HUMAN,
+];
+
+export const WORKER_TOOLS = [ASK_HUMAN, REPORT];
+
+export function toolsFor(role: string) {
+  return role === "lead" ? LEAD_TOOLS : WORKER_TOOLS;
+}

@@ -4,3 +4,4 @@ private/
 .codex/hooks.json
 wisdom.yaml
 .pi/settings.json
+node_modules/

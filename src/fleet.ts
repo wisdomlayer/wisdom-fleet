@@ -1,0 +1,948 @@
+// The fleet coordinator. It owns tasks, attempts, seats, messages and the "Needs you" inbox,
+// and reads Wisdom for evidence. The agents themselves are unmodified interactive sessions of
+// Claude Code, Codex or Pi; each harness's specifics live in its adapter (harness/*.ts).
+//
+// Two roles:
+//   worker  does one task in its own git worktree, and has two fleet tools: ask_human and report.
+//   lead    the orchestrator (lead.ts): one agent in the main checkout that creates, stops and
+//           messages workers and reads their recorded sessions. Workers never talk to each other;
+//           the fleet tells the lead what happens to them with "[fleet]" notices.
+// What shapes each agent's decisions (instructions, memory, skills, settings) is recorded at
+// launch, at its report and when it exits (persona.ts).
+
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { Db, now, shortId, type Attempt, type HarnessId, type Interaction, type MessageSource, type Task } from "./db.ts";
+import * as g from "./git.ts";
+import { type RepoPaths } from "./paths.ts";
+import { killTree, launchSeat, pidAlive, readSeatInfo, SeatConnection } from "./seats.ts";
+import { sessionEvidence } from "./wisdom.ts";
+import { claimsCheck, staleCheck, DEFAULT_CHECK_PATTERN, type WorkerReport } from "./checks.ts";
+import { adapterFor, isHarness } from "./harness/index.ts";
+import { codexHookStatus, hookFlags } from "./harness/codex.ts";
+import { hookCommand } from "./harness/claude.ts";
+import { diffPersona, PersonaStore, type PersonaChange, type PersonaItem, type SourceSpec } from "./persona.ts";
+import { leadInstructions, notice, workerInstructions } from "./lead.ts";
+
+export type FleetOptions = {
+  db: Db;
+  paths: RepoPaths;
+  url: string; // daemon base URL the seats call back to
+  token: string; // internal secret: seat tokens are derived from it
+};
+
+const READY_QUIET_MS = 1200;
+const ACCEPT_TIMEOUT_MS = 45_000;
+const STARTUP_TIMEOUT_MS = 40_000;
+const LIVE = ["starting", "idle", "working"];
+export const LEAD_TASK = "lead";
+
+export const DEFAULTS: Record<string, string> = {
+  maxParallel: "3",
+  defaultHarness: "claude",
+  claudeBin: process.platform === "win32" ? "claude.exe" : "claude",
+  codexBin: "",
+  piBin: "",
+  model: "",
+  codexModel: "",
+  piModel: "",
+  permissionMode: "",
+  codexSandbox: "",
+  codexApproval: "",
+  codexHookTrust: "review",
+  leadHarness: "",
+  leadModel: "",
+  leadAnswersPermissions: "off",
+  checkCommand: "",
+  setupCommand: "",
+};
+
+function normText(s: string): string {
+  return s
+    .replace(/<\/?pasted_content[^>]*>/g, " ") // Claude wraps a multi-line paste in these tags
+    .replace(/\r\n?/g, "\n")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function summarizeTool(name: string, input: Record<string, unknown> | undefined): string {
+  const i = input ?? {};
+  const pick = i.command ?? i.cmd ?? i.file_path ?? i.path ?? i.pattern ?? i.url ?? i.description ?? "";
+  const s = typeof pick === "string" ? pick : JSON.stringify(pick);
+  return `${name}${s ? ` ${s.length > 90 ? s.slice(0, 87) + "…" : s}` : ""}`;
+}
+
+type LiveSeat = {
+  conn: SeatConnection | null;
+  sessionStarted: boolean;
+  lastOutput: number;
+  reconnecting: boolean;
+  startupTimer?: NodeJS.Timeout;
+  /** A resumed Codex session with nothing to send: no hook fires until a prompt, so a quiet terminal means ready. */
+  readyOnQuiet?: boolean;
+};
+
+const LEAD_IN: Record<MessageSource, string> = {
+  developer: "The developer's request is pasted below. Treat it as their own words.",
+  lead: "A message from your lead, who coordinates this fleet for the developer, is pasted below.",
+  fleet: "Fleet notices are pasted below.",
+};
+
+export class Fleet extends EventEmitter {
+  readonly db: Db;
+  readonly paths: RepoPaths;
+  readonly repo: string;
+  readonly personas: PersonaStore;
+  private url: string;
+  private token: string;
+  private seats = new Map<string, LiveSeat>();
+  private waiters = new Map<string, Set<() => void>>();
+  private delivering = new Set<string>();
+  private scheduling = false;
+
+  constructor(o: FleetOptions) {
+    super();
+    this.setMaxListeners(100);
+    this.db = o.db;
+    this.paths = o.paths;
+    this.repo = o.paths.repo;
+    this.url = o.url;
+    this.token = o.token;
+    this.personas = new PersonaStore(o.paths.blobs);
+  }
+
+  setting(key: string): string {
+    return this.db.getSetting(key) || DEFAULTS[key] || "";
+  }
+
+  private changed(reason: string) {
+    this.emit("change", reason);
+  }
+
+  log(attemptId: string | null, type: string, data: unknown) {
+    this.db.insertEvent(attemptId, type, data);
+  }
+
+  // ------------------------------------------------------------ seat tokens
+
+  /** Each seat gets its own token, so a seat can act only as its own attempt. */
+  seatToken(attemptId: string): string {
+    return createHmac("sha256", this.token).update(`seat:${attemptId}`).digest("hex");
+  }
+
+  verifySeat(attemptId: string, token: string): boolean {
+    if (!attemptId || !token) return false;
+    const want = Buffer.from(this.seatToken(attemptId));
+    const got = Buffer.from(token);
+    return want.length === got.length && timingSafeEqual(want, got);
+  }
+
+  // ------------------------------------------------------------------ tasks
+
+  async createTask(input: {
+    prompt: string;
+    title?: string;
+    criteria?: string[];
+    base?: string;
+    start?: boolean;
+    harness?: string;
+    model?: string;
+    createdBy?: string;
+  }): Promise<Task> {
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new Error("a task needs a prompt");
+    const harness = input.harness || this.setting("defaultHarness");
+    if (!isHarness(harness)) throw new Error(`unknown harness "${harness}": use claude, codex or pi`);
+    const baseRef = input.base ?? (await g.currentBranch(this.repo));
+    const baseCommit = await g.resolveCommit(this.repo, baseRef);
+    const id = shortId("t");
+    const title = (input.title ?? prompt.split("\n")[0]).slice(0, 80);
+    this.db.insertTask({
+      id, title, prompt, criteria: (input.criteria ?? []).map((c) => c.trim()).filter(Boolean),
+      base_ref: baseRef, base_commit: baseCommit, status: "queued", harness, role: "worker",
+      model: input.model?.trim() || null, created_by: input.createdBy ?? "developer",
+    });
+    this.log(null, "task.created", { id, title, baseRef, baseCommit, harness, by: input.createdBy ?? "developer" });
+    this.changed("task");
+    if (input.start === false) this.db.updateTask(id, { status: "active" }); // held: not picked up by the scheduler
+    else void this.schedule();
+    return this.db.getTask(id)!;
+  }
+
+  /** Starts queued worker tasks while there is capacity. Idempotent: a task with a live attempt is never started twice. */
+  async schedule(): Promise<void> {
+    if (this.scheduling) return;
+    this.scheduling = true;
+    try {
+      for (;;) {
+        const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
+        const live = this.db.liveWorkerAttempts().length;
+        if (live >= max) break;
+        const next = this.db.listTasks().find((t) => t.status === "queued" && t.role === "worker");
+        if (!next) break;
+        this.db.updateTask(next.id, { status: "active" });
+        try {
+          await this.startAttempt(next, { fresh: true });
+        } catch (e) {
+          this.log(null, "attempt.start_failed", { task: next.id, error: String(e) });
+          this.notifyLead(`${next.id} (${next.title}) could not start: ${String(e).slice(0, 300)}`);
+          this.changed("error");
+        }
+      }
+    } finally {
+      this.scheduling = false;
+    }
+  }
+
+  queuedReason(task: Task): string | null {
+    if (task.status !== "queued") return null;
+    const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
+    const live = this.db.liveWorkerAttempts().length;
+    return live >= max ? `waiting for a free slot (${live} of ${max} running)` : "starting";
+  }
+
+  // --------------------------------------------------------------- attempts
+
+  private async startAttempt(task: Task, opts: { fresh: boolean; firstMessage?: string }): Promise<Attempt> {
+    const prev = task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
+    if (prev && LIVE.includes(prev.state)) throw new Error(`task ${task.id} already has a live attempt (${prev.id})`);
+    const adapter = adapterFor(task.harness);
+    const n = this.db.attemptsFor(task.id).length + 1;
+    const id = shortId("a");
+    const sessionId = adapter.namesOwnSession ? `pending-${id}` : crypto.randomUUID();
+    let worktree: string;
+    let branch: string;
+    if (task.role === "lead") {
+      worktree = this.repo; // the lead reads the main checkout and changes nothing in it
+      branch = await g.currentBranch(this.repo).catch(() => "");
+    } else if (!opts.fresh && prev && (await g.worktreeExists(prev.worktree))) {
+      worktree = prev.worktree; // a retry keeps its work unless a fresh start is asked for
+      branch = prev.branch;
+    } else {
+      branch = `fleet/${task.id}-${n}`;
+      worktree = path.join(this.paths.worktrees, `${task.id}-${n}`);
+      await g.createWorktree(this.repo, worktree, branch, task.base_commit);
+    }
+    if (prev) {
+      this.db.updateAttempt(prev.id, { state: "superseded", ended_at: prev.ended_at ?? now() });
+      this.cancelInteractions(prev.id, "superseded by a new attempt");
+    }
+    // Bind the attempt to its worktree, branch and session before anything runs.
+    this.db.insertAttempt({ id, task_id: task.id, n, worktree, branch, session_id: sessionId, state: "starting", harness: task.harness });
+    this.db.updateTask(task.id, { current_attempt: id, status: "active" });
+    this.log(id, "attempt.created", { task: task.id, n, worktree, branch, sessionId, harness: task.harness, fresh: opts.fresh });
+
+    const setup = this.setting("setupCommand");
+    if (setup && opts.fresh && task.role === "worker") await this.runSetup(id, worktree, setup);
+
+    const first = task.role === "lead" ? opts.firstMessage : this.initialPrompt(task, n > 1 && !!prev);
+    if (first) this.db.insertMessage(id, first, task.role === "lead" ? "developer" : task.created_by === "lead" ? "lead" : "developer");
+    await this.launch(id, { resume: false });
+    this.changed("attempt");
+    return this.db.getAttempt(id)!;
+  }
+
+  private async runSetup(attemptId: string, cwd: string, command: string) {
+    const { execFile } = await import("node:child_process");
+    const res = await new Promise<{ code: number; out: string }>((resolve) =>
+      execFile(command, { cwd, shell: true, timeout: 15 * 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, encoding: "utf8" }, (e, so, se) =>
+        resolve({ code: e ? Number((e as { code?: number }).code ?? 1) : 0, out: `${so}${se}`.slice(-8000) }),
+      ),
+    );
+    this.log(attemptId, "setup", { command, ...res });
+  }
+
+  initialPrompt(task: Task, isRetry: boolean): string {
+    const lines = [task.prompt];
+    if (task.criteria.length) {
+      lines.push("", "Acceptance criteria:");
+      task.criteria.forEach((c, i) => lines.push(`${i + 1}. ${c}`));
+    }
+    if (isRetry) lines.push("", "This is a retry of an earlier attempt. Check the worktree's current state before you change anything.");
+    return lines.join("\n");
+  }
+
+  private instructionsFor(task: Task, attempt: Attempt): string {
+    return task.role === "lead" ? leadInstructions(this) : workerInstructions(task, attempt, this.leadIsLive());
+  }
+
+  private async launch(attemptId: string, opts: { resume: boolean }) {
+    const attempt = this.db.getAttempt(attemptId)!;
+    const task = this.db.getTask(attempt.task_id)!;
+    const adapter = adapterFor(attempt.harness);
+    const seatDir = path.join(this.paths.seats, attempt.id);
+    const knownSession = !attempt.session_id.startsWith("pending-");
+    const resume = opts.resume && knownSession;
+    // A harness that starts its session only on a prompt gets its next message on the command line.
+    let firstPrompt: string | null = null;
+    let firstMessageId: string | null = null;
+    if (adapter.startsOnPrompt) {
+      const next = this.db.messagesFor(attemptId).find((m) => m.state === "pending");
+      if (next) {
+        firstPrompt = next.source === "lead" ? `[lead] ${next.text}` : next.text;
+        firstMessageId = next.id;
+      }
+    }
+    // The task's own model, else the lead's, else the harness's default. `model` is Claude Code's (it predates the other harnesses).
+    const model = task.model || (task.role === "lead" ? this.setting("leadModel") : "") || this.setting(attempt.harness === "claude" ? "model" : `${attempt.harness}Model`);
+    const plan = {
+      attemptId,
+      role: task.role,
+      cwd: attempt.worktree,
+      repo: this.repo,
+      seatDir,
+      sessionId: knownSession ? attempt.session_id : null,
+      resume,
+      firstPrompt,
+      instructions: this.instructionsFor(task, attempt),
+      fleetEnv: {
+        FLEET_URL: this.url,
+        FLEET_TOKEN: this.seatToken(attempt.id),
+        FLEET_ATTEMPT: attempt.id,
+        FLEET_ROLE: task.role,
+        FLEET_HARNESS: attempt.harness,
+      },
+      model,
+      setting: (k: string) => this.setting(k),
+    };
+    const seat = adapter.prepare(plan);
+    this.snapshotPersona(attemptId, "launch", seat.launchSources);
+    if (firstMessageId) {
+      this.db.updateMessage(firstMessageId, "sent");
+      this.log(attemptId, "message.sent", { id: firstMessageId, via: "command line" });
+    }
+    const info = await launchSeat(seatDir, { command: seat.command, args: seat.args, cwd: attempt.worktree, env: seat.env, cols: 120, rows: 36 });
+    this.db.updateAttempt(attemptId, {
+      state: "starting", seat_port: info.port, seat_token: info.token, seat_pid: info.pid, exit_code: null, ended_at: null, last_event_at: now(),
+      last_activity: firstPrompt ? "starting with its first message" : "starting",
+    });
+    this.log(attemptId, resume ? "seat.resumed" : "seat.launched", { port: info.port, pid: info.pid, harness: attempt.harness, notes: seat.notes });
+    await this.connect(attemptId);
+    const live = this.seats.get(attemptId);
+    if (live) {
+      // A resumed Codex session with nothing to send stays silent until it gets a prompt.
+      live.readyOnQuiet = adapter.startsOnPrompt && resume && !firstPrompt;
+      live.startupTimer = setTimeout(() => {
+        const a = this.db.getAttempt(attemptId);
+        if (a?.state === "starting" && !this.seats.get(attemptId)?.sessionStarted) {
+          this.db.openInteraction(
+            attemptId,
+            "terminal",
+            { message: `The ${adapter.label} agent has not started after 40 s. Its terminal may be showing a startup screen (sign-in, folder trust, hook review or an update): answer it there.` },
+            "startup",
+          );
+          this.notifyLead(`${task.id} (${task.title}) has not started after 40 s: its terminal may need the developer (sign-in, trust or an update).`);
+          this.changed("interaction");
+        }
+      }, STARTUP_TIMEOUT_MS);
+    }
+    if (attempt.harness === "codex" && this.setting("codexHookTrust") !== "bypass") void this.checkCodexHooks(attemptId, attempt.worktree);
+  }
+
+  /** Codex runs a hook only after the developer trusted it. Say so before the seat looks stuck. */
+  private async checkCodexHooks(attemptId: string, cwd: string) {
+    const adapter = adapterFor("codex");
+    const hooks = await codexHookStatus(adapter.command((k) => this.setting(k)), cwd, hookFlags(this.repo, path.resolve(cwd) !== path.resolve(this.repo)));
+    if (!hooks) return;
+    const untrusted = hooks.filter((h) => h.command === hookCommand() && h.trust !== "trusted");
+    if (!untrusted.length) return;
+    this.db.openInteraction(
+      attemptId,
+      "terminal",
+      { message: `Codex has not trusted the fleet's hooks yet (${untrusted.length} events), so the fleet cannot follow this agent. In its terminal type /hooks, review the fleet's hook (node …/hook.ts) and trust it. Once trusted it stays trusted for every Codex seat.` },
+      "codex-hook-trust",
+    );
+    this.log(attemptId, "codex.hooks_untrusted", { events: untrusted.map((h) => h.event) });
+    this.changed("interaction");
+  }
+
+  private async connect(attemptId: string): Promise<boolean> {
+    const a = this.db.getAttempt(attemptId);
+    if (!a?.seat_port || !a.seat_token) return false;
+    let conn: SeatConnection;
+    try {
+      conn = await SeatConnection.connect(a.seat_port, a.seat_token);
+    } catch {
+      return false;
+    }
+    const live: LiveSeat = this.seats.get(attemptId) ?? { conn: null, sessionStarted: a.state !== "starting", lastOutput: Date.now(), reconnecting: false };
+    live.conn = conn;
+    this.seats.set(attemptId, live);
+    conn.on("data", () => {
+      live.lastOutput = Date.now();
+    });
+    conn.on("exit", (code: number) => this.onSeatExit(attemptId, code));
+    conn.on("close", () => {
+      if (conn.exited !== null) return;
+      void this.reconnect(attemptId);
+    });
+    return true;
+  }
+
+  private async reconnect(attemptId: string) {
+    const live = this.seats.get(attemptId);
+    if (!live || live.reconnecting) return;
+    live.reconnecting = true;
+    live.conn = null;
+    for (let i = 0; i < 5; i++) {
+      await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+      if (await this.connect(attemptId)) {
+        live.reconnecting = false;
+        return;
+      }
+    }
+    live.reconnecting = false;
+    const a = this.db.getAttempt(attemptId);
+    if (a && !pidAlive(a.seat_pid)) this.onSeatExit(attemptId, -1);
+  }
+
+  private onSeatExit(attemptId: string, code: number) {
+    const a = this.db.getAttempt(attemptId);
+    const live = this.seats.get(attemptId);
+    if (live?.startupTimer) clearTimeout(live.startupTimer);
+    this.seats.delete(attemptId);
+    if (!a) return;
+    const wasRunning = LIVE.includes(a.state);
+    if (wasRunning) this.db.updateAttempt(attemptId, { state: "exited", exit_code: code, ended_at: now() });
+    else this.db.updateAttempt(attemptId, { exit_code: code, ended_at: a.ended_at ?? now() });
+    this.cancelInteractions(attemptId, "the agent's process ended");
+    for (const m of this.db.messagesFor(attemptId)) if (m.state === "sent") this.db.updateMessage(m.id, "uncertain");
+    this.log(attemptId, "seat.exited", { code });
+    this.snapshotPersonaSafe(attemptId, "exit");
+    const task = this.db.getTask(a.task_id);
+    if (task?.role === "worker" && wasRunning && !a.reported) this.notifyLead(`${task.id} (${task.title}): its agent process ended (exit ${code}) before it reported. control_task resume continues its session.`);
+    this.changed("attempt");
+    void this.schedule();
+  }
+
+  /** Reattaches to seats that survived a daemon restart; marks the rest as exited (resumable). */
+  async recover() {
+    for (const a of this.db.liveAttempts()) {
+      const info = readSeatInfo(path.join(this.paths.seats, a.id, "seat.json"));
+      const alive = info && !info.exited && pidAlive(info.pid);
+      if (alive && (await this.connect(a.id))) {
+        const live = this.seats.get(a.id)!;
+        live.sessionStarted = a.state !== "starting";
+        this.log(a.id, "seat.reattached", { port: info.port });
+        continue;
+      }
+      this.db.updateAttempt(a.id, { state: "exited", exit_code: info?.exited?.code ?? null, ended_at: now() });
+      this.cancelInteractions(a.id, "the fleet restarted and the agent was gone");
+      this.log(a.id, "seat.lost", {});
+    }
+    for (const a of this.db.listAttempts()) {
+      for (const m of this.db.messagesFor(a.id)) if (m.state === "sent") this.db.updateMessage(m.id, "uncertain");
+    }
+    this.changed("recover");
+    void this.schedule();
+    setInterval(() => this.tick(), 500).unref();
+  }
+
+  /** Delivers pending messages to seats that are ready. */
+  private tick() {
+    for (const [attemptId, live] of this.seats) {
+      const a = this.db.getAttempt(attemptId);
+      if (!a || !live.conn?.open) continue;
+      if (live.readyOnQuiet && !live.sessionStarted && Date.now() - live.lastOutput > 5000) {
+        live.sessionStarted = true;
+        live.readyOnQuiet = false;
+        if (live.startupTimer) clearTimeout(live.startupTimer);
+        this.db.updateAttempt(attemptId, { state: "idle", last_activity: "resumed, waiting for a message" });
+        this.changed("attempt");
+      }
+      if (!live.sessionStarted || a.state !== "idle") continue;
+      if (Date.now() - live.lastOutput < READY_QUIET_MS) continue;
+      if (this.db.openInteractions(attemptId).length) continue;
+      const next = this.db.messagesFor(attemptId).find((m) => m.state === "pending");
+      if (next && !this.delivering.has(attemptId)) void this.deliver(attemptId, next.id, next.text, next.source);
+    }
+  }
+
+  private async deliver(attemptId: string, messageId: string, text: string, source: MessageSource) {
+    const live = this.seats.get(attemptId);
+    if (!live?.conn) return;
+    this.delivering.add(attemptId);
+    try {
+      const sentAt = now();
+      this.db.updateMessage(messageId, "sent");
+      this.db.updateAttempt(attemptId, { state: "working", last_activity: "message typed, waiting for the agent to take it" });
+      this.log(attemptId, "message.sent", { id: messageId, source });
+      const typed = source === "lead" && !/[\r\n]/.test(text) ? `[lead] ${text}` : text;
+      await live.conn.typeMessage(typed, LEAD_IN[source]);
+      this.changed("message");
+      setTimeout(() => {
+        const m = this.db.messagesFor(attemptId).find((x) => x.id === messageId);
+        if (m?.state === "sent") {
+          // Never retyped automatically: a blind resend could start a duplicate paid turn.
+          this.db.updateMessage(messageId, "uncertain");
+          const a = this.db.getAttempt(attemptId);
+          if (a?.state === "working" && (a.last_event_at ?? "") <= sentAt) this.db.updateAttempt(attemptId, { state: "idle", last_activity: "a message was not confirmed; check the terminal" });
+          this.log(attemptId, "message.uncertain", { id: messageId });
+          this.changed("message");
+        }
+      }, ACCEPT_TIMEOUT_MS);
+    } finally {
+      this.delivering.delete(attemptId);
+    }
+  }
+
+  // ------------------------------------------------------------------ hooks
+
+  /** One lifecycle event from a seat, in Claude Code's hook shape (Codex sends the same; Pi's extension translates). */
+  onHook(attemptId: string, event: Record<string, unknown>): { interaction?: string } {
+    const a = this.db.getAttempt(attemptId);
+    if (!a) return {};
+    const task = this.db.getTask(a.task_id)!;
+    const name = String(event.hook_event_name ?? "");
+    const live = this.seats.get(attemptId);
+    const t = now();
+    this.db.updateAttempt(attemptId, { last_event_at: t });
+    const toolName = String(event.tool_name ?? "");
+    const toolInput = (event.tool_input ?? {}) as Record<string, unknown>;
+    const toolUseId = typeof event.tool_use_id === "string" ? event.tool_use_id : null;
+    let result: { interaction?: string } = {};
+    const current = LIVE.includes(a.state);
+
+    switch (name) {
+      case "SessionStart": {
+        if (live) {
+          live.sessionStarted = true;
+          live.readyOnQuiet = false;
+          live.lastOutput = Date.now();
+          if (live.startupTimer) clearTimeout(live.startupTimer);
+        }
+        // Codex names its session itself: learn it from the first SessionStart.
+        const sid = typeof event.session_id === "string" ? event.session_id : "";
+        if (sid && a.session_id.startsWith("pending-") && !this.db.listAttempts().some((x) => x.session_id === sid)) {
+          this.db.updateAttempt(attemptId, { session_id: sid });
+          this.log(attemptId, "session.named", { sessionId: sid });
+        }
+        for (const i of this.db.openInteractions(attemptId)) if (i.request_id === "startup" || i.request_id === "codex-hook-trust") this.resolve(i.id, "resolved", { by: "agent started" });
+        // A harness that started on its command-line prompt is already working on it.
+        const promptQueued = this.db.messagesFor(attemptId).some((m) => m.state === "sent");
+        if (current && a.state === "starting") this.db.updateAttempt(attemptId, { state: promptQueued ? "working" : "idle", last_activity: promptQueued ? "working on its first message" : "ready" });
+        break;
+      }
+      case "UserPromptSubmit": {
+        const prompt = normText(String(event.prompt ?? ""));
+        const sent = this.db.messagesFor(attemptId).find((m) => (m.state === "sent" || m.state === "uncertain") && prompt.includes(normText(m.text)));
+        if (sent) this.db.updateMessage(sent.id, "accepted");
+        if (current) this.db.updateAttempt(attemptId, { state: "working", turns: a.turns + 1, last_activity: "thinking" });
+        break;
+      }
+      case "PreToolUse":
+        if (current) this.db.updateAttempt(attemptId, { state: "working", last_activity: summarizeTool(toolName, toolInput) });
+        if (toolName === "AskUserQuestion") {
+          const i = this.db.openInteraction(attemptId, "terminal", { message: "The agent asked a question in its terminal.", questions: toolInput.questions ?? null }, toolUseId ?? `ask-${t}`);
+          result = { interaction: i.id };
+          if (task.role === "worker") this.notifyLead(`${task.id} (${task.title}) asked a question in its terminal (request ${i.id}); the developer answers it there.`);
+        }
+        break;
+      case "PostToolUse":
+      case "PostToolUseFailure":
+        if (toolUseId) {
+          for (const i of this.db.openInteractions(attemptId)) {
+            if (i.request_id === toolUseId) this.resolve(i.id, "resolved", { by: "answered in the terminal" });
+          }
+        }
+        if (current) this.db.updateAttempt(attemptId, { last_activity: `${name === "PostToolUseFailure" ? "failed: " : "done: "}${summarizeTool(toolName, toolInput)}` });
+        break;
+      case "PermissionRequest": {
+        const reqId = toolUseId ?? `perm-${toolName}-${JSON.stringify(toolInput).slice(0, 200)}`;
+        const fresh = !this.db.openInteractions(attemptId).some((i) => i.request_id === reqId);
+        const i = this.db.openInteraction(attemptId, "approval", { tool_name: toolName, tool_input: toolInput, summary: summarizeTool(toolName, toolInput) }, reqId);
+        result = { interaction: i.id };
+        if (fresh && task.role === "worker") {
+          const who = this.setting("leadAnswersPermissions") === "on" ? "You may answer it with answer_worker." : "It is the developer's decision.";
+          this.notifyLead(`${task.id} (${task.title}) needs permission (request ${i.id}): ${summarizeTool(toolName, toolInput)}. ${who}`);
+        }
+        break;
+      }
+      case "Notification": {
+        const kind = String(event.notification_type ?? "");
+        if (kind === "permission_prompt" && this.db.openInteractions(attemptId).length === 0) {
+          this.db.openInteraction(attemptId, "terminal", { message: String(event.message ?? "The agent is waiting in its terminal.") }, `notify-${t}`);
+        }
+        break;
+      }
+      case "Stop": {
+        const failed = typeof event.error === "string" && event.error ? event.error.slice(0, 300) : "";
+        if (current) this.db.updateAttempt(attemptId, { state: "idle", last_activity: failed ? `turn failed: ${failed}` : event.aborted ? "turn interrupted" : "turn finished" });
+        if (failed) this.log(attemptId, "turn.failed", { error: failed });
+        for (const i of this.db.openInteractions(attemptId)) if (i.kind === "terminal" && i.request_id?.startsWith("notify-")) this.resolve(i.id, "resolved", { by: "turn finished" });
+        const fresh = this.db.getAttempt(attemptId)!;
+        const pending = this.db.messagesFor(attemptId).some((m) => m.state === "pending");
+        if (task.role === "worker" && !fresh.reported && !pending) {
+          const last = typeof event.last_assistant_message === "string" ? ` Its last words: ${event.last_assistant_message.slice(0, 300)}` : "";
+          this.notifyLead(failed ? `${task.id} (${task.title}) stopped on an error from its harness: ${failed}` : `${task.id} (${task.title}) finished a turn without reporting.${last}`);
+        }
+        break;
+      }
+      case "SessionEnd":
+        break;
+    }
+    this.log(attemptId, `hook.${name}`, { tool: toolName || undefined, toolUseId: toolUseId || undefined });
+    this.changed("hook");
+    return result;
+  }
+
+  // ----------------------------------------------------------- interactions
+
+  /** Opened by the MCP bridge (ask_human). */
+  openFromBridge(attemptId: string, kind: "question", payload: Record<string, unknown>): Interaction {
+    const a = this.db.getAttempt(attemptId);
+    if (!a) throw new Error("unknown attempt");
+    const i = this.db.openInteraction(attemptId, kind, payload, null);
+    this.log(attemptId, "interaction.opened", { id: i.id, kind });
+    const task = this.db.getTask(a.task_id)!;
+    if (task.role === "worker") {
+      const opts = Array.isArray(payload.options) && payload.options.length ? ` Options: ${(payload.options as string[]).join(" | ")}.` : "";
+      this.notifyLead(`${task.id} (${task.title}) asks (request ${i.id}): ${String(payload.question ?? "")}${opts} Answer with answer_worker, or ask the developer.`);
+    }
+    this.changed("interaction");
+    return i;
+  }
+
+  /**
+   * An answer from the developer or the lead. Bound to the attempt that asked: an answer for a
+   * superseded, stopped or exited attempt is refused, so an old approval can never authorize a retry.
+   */
+  answer(id: string, resolution: Record<string, unknown>, by: "developer" | "lead" = "developer"): Interaction {
+    const i = this.db.getInteraction(id);
+    if (!i) throw new Error("unknown interaction");
+    if (i.state !== "open") throw new Error(`this request is already ${i.state}`);
+    const a = this.db.getAttempt(i.attempt_id);
+    if (!a || !LIVE.includes(a.state)) throw new Error("the attempt that asked is no longer running");
+    if (i.kind === "approval" && !("allow" in resolution) && !resolution.terminal) throw new Error("an approval needs allow: true|false, or terminal: true");
+    if (i.kind === "question" && typeof resolution.answer !== "string") throw new Error("a question needs an answer");
+    this.resolve(id, "resolved", { ...resolution, by });
+    return this.db.getInteraction(id)!;
+  }
+
+  private resolve(id: string, state: "resolved" | "cancelled", resolution: Record<string, unknown>) {
+    if (this.db.resolveInteraction(id, state, resolution)) {
+      const i = this.db.getInteraction(id)!;
+      this.log(i.attempt_id, `interaction.${state}`, { id, resolution });
+      for (const w of this.waiters.get(id) ?? []) w();
+      this.waiters.delete(id);
+      this.changed("interaction");
+    }
+  }
+
+  private cancelInteractions(attemptId: string, why: string) {
+    for (const i of this.db.openInteractions(attemptId)) this.resolve(i.id, "cancelled", { why });
+  }
+
+  /** Long-poll: resolves when the interaction is no longer open, or after timeoutMs. */
+  waitFor(id: string, timeoutMs = 25_000): Promise<Interaction | undefined> {
+    const i = this.db.getInteraction(id);
+    if (!i || i.state !== "open") return Promise.resolve(i);
+    return new Promise((resolve) => {
+      const set = this.waiters.get(id) ?? new Set();
+      const done = () => {
+        clearTimeout(timer);
+        set.delete(done);
+        resolve(this.db.getInteraction(id));
+      };
+      const timer = setTimeout(done, timeoutMs);
+      set.add(done);
+      this.waiters.set(id, set);
+    });
+  }
+
+  onReport(attemptId: string, report: WorkerReport) {
+    this.db.insertReport(attemptId, report);
+    this.db.updateAttempt(attemptId, { reported: 1 });
+    this.log(attemptId, "report", { summary: report.summary });
+    this.changed("report");
+    this.snapshotPersonaSafe(attemptId, "report");
+    void this.verify(attemptId)
+      .then((v) => {
+        const a = this.db.getAttempt(attemptId)!;
+        const task = this.db.getTask(a.task_id)!;
+        this.notifyLead(
+          `${task.id} (${task.title}, ${a.harness}) reported: ${String(report.summary ?? "").slice(0, 300)} Checks: tests after the last edit: ${v.stale.verdict}; claims vs evidence: ${v.claims.verdict}${v.recorded ? "" : " (Wisdom has no recording of this session)"}. Details: worker_result ${task.id}.`,
+        );
+      })
+      .catch((e) => this.log(attemptId, "verify.failed", { error: String(e) }));
+  }
+
+  // ------------------------------------------------------------------- lead
+
+  leadTask(): Task | undefined {
+    return this.db.getTask(LEAD_TASK);
+  }
+
+  leadAttempt(): Attempt | undefined {
+    const t = this.leadTask();
+    return t?.current_attempt ? this.db.getAttempt(t.current_attempt) : undefined;
+  }
+
+  leadIsLive(): boolean {
+    const a = this.leadAttempt();
+    return !!a && LIVE.includes(a.state);
+  }
+
+  /**
+   * Starts the lead, or resumes it. A new lead (or a different harness) starts a new session;
+   * otherwise the lead's session continues where it stopped. `goal` is typed as its first message.
+   */
+  async startLead(opts: { harness?: string; model?: string; goal?: string; fresh?: boolean } = {}): Promise<Attempt> {
+    const harness = opts.harness || this.setting("leadHarness") || this.setting("defaultHarness");
+    if (!isHarness(harness)) throw new Error(`unknown harness "${harness}"`);
+    let task = this.leadTask();
+    const cur = this.leadAttempt();
+    if (cur && LIVE.includes(cur.state)) {
+      if (opts.goal) this.sendMessage(cur.id, opts.goal);
+      return cur;
+    }
+    if (!task) {
+      const branch = await g.currentBranch(this.repo).catch(() => "HEAD");
+      this.db.insertTask({
+        id: LEAD_TASK, title: "Fleet lead", prompt: "Coordinate the fleet for the developer.", criteria: [],
+        base_ref: branch, base_commit: await g.resolveCommit(this.repo, "HEAD"), status: "active",
+        harness: harness as HarnessId, role: "lead", model: opts.model?.trim() || null, created_by: "developer",
+      });
+      task = this.leadTask()!;
+    } else {
+      this.db.updateTask(LEAD_TASK, { harness: harness as HarnessId, status: "active", ...(opts.model !== undefined ? { model: opts.model.trim() || null } : {}) });
+      task = this.leadTask()!;
+    }
+    const greeting = opts.goal?.trim() || "You are now the fleet's lead. Call fleet_status, tell the developer in two or three lines what is running, then wait for their instructions.";
+    if (cur && !opts.fresh && cur.harness === harness && cur.state !== "superseded" && !cur.session_id.startsWith("pending-")) {
+      if (opts.goal) this.db.insertMessage(cur.id, opts.goal, "developer");
+      return this.resume(cur.id);
+    }
+    const a = await this.startAttempt(task, { fresh: true, firstMessage: greeting });
+    this.changed("lead");
+    return a;
+  }
+
+  /** A notice for the lead, typed when it is free. Notices that arrive together are sent as one message. */
+  notifyLead(text: string) {
+    const a = this.leadAttempt();
+    if (!a || !LIVE.includes(a.state)) return;
+    const line = notice(text);
+    if (!this.db.appendToPendingNotice(a.id, line)) this.db.insertMessage(a.id, line, "fleet");
+    this.log(a.id, "lead.notice", { text });
+    this.changed("message");
+  }
+
+  // ----------------------------------------------------------------- persona
+
+  private sourcesFor(attempt: Attempt) {
+    return adapterFor(attempt.harness).sources({ cwd: attempt.worktree, repo: this.repo, env: process.env as Record<string, string | undefined> });
+  }
+
+  /** Records what shapes this agent's decisions now. The fleet's own launch inputs come from the launch snapshot. */
+  private snapshotPersona(attemptId: string, phase: "launch" | "report" | "exit", launchSources?: SourceSpec[]) {
+    const a = this.db.getAttempt(attemptId)!;
+    const fleetItems = launchSources ? this.personas.scan(launchSources) : this.launchItems(attemptId);
+    const items = [...fleetItems, ...this.personas.scan(this.sourcesFor(a))];
+    this.db.insertPersona(attemptId, phase, a.harness, items);
+    this.log(attemptId, "persona.recorded", { phase, items: items.length });
+  }
+
+  private snapshotPersonaSafe(attemptId: string, phase: "report" | "exit") {
+    try {
+      this.snapshotPersona(attemptId, phase);
+    } catch (e) {
+      this.log(attemptId, "persona.failed", { phase, error: String(e) });
+    }
+  }
+
+  private launchItems(attemptId: string): PersonaItem[] {
+    const launches = this.db.personasFor(attemptId).filter((p) => p.phase === "launch");
+    return ((launches.at(-1)?.items ?? []) as PersonaItem[]).filter((i) => i.scope === "fleet");
+  }
+
+  /** The launch snapshot, the current state, and what changed between them. */
+  persona(taskOrAttempt: string): { attempt: string; harness: HarnessId; launch: { created_at: string; items: PersonaItem[] } | null; now: PersonaItem[]; changes: PersonaChange[]; history: { phase: string; created_at: string; changes: number }[] } {
+    const a = this.resolveAttempt(taskOrAttempt);
+    const rows = this.db.personasFor(a.id);
+    const launch = [...rows].reverse().find((r) => r.phase === "launch");
+    const current = [...this.launchItems(a.id), ...this.personas.scan(this.sourcesFor(a))];
+    const launchItems = (launch?.items ?? []) as PersonaItem[];
+    const history = rows.map((r, i) => ({ phase: r.phase, created_at: r.created_at, changes: i === 0 ? 0 : diffPersona(rows[i - 1].items as PersonaItem[], r.items as PersonaItem[]).length }));
+    return { attempt: a.id, harness: a.harness, launch: launch ? { created_at: launch.created_at, items: launchItems } : null, now: current, changes: launch ? diffPersona(launchItems, current) : [], history };
+  }
+
+  // --------------------------------------------------------------- controls
+
+  sendMessage(taskOrAttempt: string, text: string, source: MessageSource = "developer") {
+    const a = this.resolveAttempt(taskOrAttempt);
+    if (!text.trim()) throw new Error("empty message");
+    const m = this.db.insertMessage(a.id, text, source);
+    this.log(a.id, "message.saved", { id: m.id, source });
+    this.changed("message");
+    if (a.state === "exited") void this.resume(a.id);
+    return m;
+  }
+
+  typeRaw(attemptId: string, data: string) {
+    const live = this.seats.get(attemptId);
+    if (!live?.conn?.open) throw new Error("this agent's terminal is not connected");
+    live.conn.write(data);
+  }
+
+  resize(attemptId: string, cols: number, rows: number) {
+    this.seats.get(attemptId)?.conn?.resize(cols, rows);
+  }
+
+  async stop(taskOrAttempt: string) {
+    const a = this.resolveAttempt(taskOrAttempt);
+    if (!LIVE.includes(a.state)) return a;
+    this.db.updateAttempt(a.id, { state: "stopped", ended_at: now() });
+    this.cancelInteractions(a.id, "stopped");
+    for (const m of this.db.messagesFor(a.id)) if (m.state === "pending") this.db.updateMessage(m.id, "cancelled");
+    const live = this.seats.get(a.id);
+    live?.conn?.kill();
+    // Confirm: if the seat host is still there shortly after, end its process tree (ours only).
+    setTimeout(() => {
+      const cur = this.db.getAttempt(a.id);
+      if (cur?.seat_pid && pidAlive(cur.seat_pid)) killTree(cur.seat_pid);
+    }, 4000);
+    this.log(a.id, "attempt.stopped", {});
+    this.changed("attempt");
+    void this.schedule();
+    return this.db.getAttempt(a.id)!;
+  }
+
+  async resume(taskOrAttempt: string) {
+    const a = this.resolveAttempt(taskOrAttempt);
+    if (LIVE.includes(a.state)) return a;
+    if (a.state === "superseded") throw new Error("this attempt was replaced; resume the task's current attempt");
+    if (!(await g.worktreeExists(a.worktree))) throw new Error(`the worktree ${a.worktree} is gone`);
+    this.seats.set(a.id, { conn: null, sessionStarted: false, lastOutput: Date.now(), reconnecting: false });
+    await this.launch(a.id, { resume: true });
+    this.changed("attempt");
+    return this.db.getAttempt(a.id)!;
+  }
+
+  async retry(taskId: string, opts: { fresh?: boolean } = {}) {
+    const task = this.getTask(taskId);
+    if (task.role === "lead") return this.startLead({ fresh: true });
+    const cur = task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
+    if (cur && LIVE.includes(cur.state)) await this.stop(cur.id);
+    await new Promise((r) => setTimeout(r, 300));
+    return this.startAttempt(this.getTask(taskId), { fresh: !!opts.fresh });
+  }
+
+  async start(taskId: string) {
+    const task = this.getTask(taskId);
+    if (task.role === "lead") return this.startLead();
+    if (task.status === "archived" || task.status === "landed") throw new Error(`task is ${task.status}`);
+    const cur = task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
+    if (cur && LIVE.includes(cur.state)) return cur; // dedupe repeated starts
+    if (!cur) {
+      this.db.updateTask(taskId, { status: "queued" });
+      await this.schedule();
+      return undefined;
+    }
+    return this.resume(cur.id);
+  }
+
+  getTask(id: string): Task {
+    const t = this.db.getTask(id) ?? this.db.listTasks().find((x) => x.id.startsWith(id));
+    if (!t) throw new Error(`no task ${id}`);
+    return t;
+  }
+
+  resolveAttempt(taskOrAttempt: string): Attempt {
+    const direct = this.db.getAttempt(taskOrAttempt);
+    if (direct) return direct;
+    const task = this.getTask(taskOrAttempt);
+    const a = task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
+    if (!a) throw new Error(`task ${task.id} has no attempt yet`);
+    return a;
+  }
+
+  private workerAttempt(taskOrAttempt: string): Attempt {
+    const a = this.resolveAttempt(taskOrAttempt);
+    if (this.db.getTask(a.task_id)?.role === "lead") throw new Error("the lead has no worktree of its own: it works in the main checkout and changes nothing");
+    return a;
+  }
+
+  // ------------------------------------------------------------- evidence
+
+  async revision(a: Attempt): Promise<string> {
+    const head = await g.out(a.worktree, ["rev-parse", "HEAD"]).catch(() => "?");
+    const dirty = (await g.statusEntries(a.worktree)).length > 0;
+    return `${head.slice(0, 12)}${dirty ? "+uncommitted" : ""}`;
+  }
+
+  async diff(taskOrAttempt: string) {
+    const a = this.workerAttempt(taskOrAttempt);
+    const task = this.db.getTask(a.task_id)!;
+    if (!(await g.worktreeExists(a.worktree))) return { patch: "", files: [], missing: true };
+    return { ...(await g.fullDiff(a.worktree, task.base_commit)), missing: false };
+  }
+
+  /** Runs the Wisdom evidence checks for an attempt and stores them against the current revision. */
+  async verify(taskOrAttempt: string) {
+    const a = this.workerAttempt(taskOrAttempt);
+    const task = this.db.getTask(a.task_id)!;
+    const revision = await this.revision(a);
+    const ev = await sessionEvidence(this.repo, a.session_id);
+    const checkCommand = this.setting("checkCommand") || null;
+    const stale = staleCheck(ev, { pattern: DEFAULT_CHECK_PATTERN, checkCommand });
+    const d = await this.diff(a.id);
+    const report = this.db.latestReport(a.id)?.report as WorkerReport | undefined;
+    const claims = claimsCheck({ criteria: task.criteria, report: report ?? null, evidence: ev, diffFiles: d.files.map((f) => f.path), firstPrompt: task.prompt, checkCommand });
+    this.db.insertCheck(a.id, "tests_cover_last_edit", stale.verdict, stale, revision);
+    this.db.insertCheck(a.id, "claims_vs_evidence", claims.verdict, claims, revision);
+    this.log(a.id, "verified", { stale: stale.verdict, claims: claims.verdict, revision });
+    this.changed("verify");
+    return { revision, recorded: ev.found, gaps: ev.gaps, stale, claims };
+  }
+
+  // ------------------------------------------------------------------ board
+
+  groupOf(task: Task, a: Attempt | undefined, open: Interaction[]): string {
+    if (task.status === "landed") return "landed";
+    if (task.status === "archived") return "archived";
+    if (task.status === "queued" || !a) return task.status === "active" && !a ? "held" : "queued";
+    if (open.length) return "needs_you";
+    if (a.state === "working" || a.state === "starting") return "running";
+    if (a.state === "idle") return a.reported || a.turns > 0 ? "review" : "running";
+    if (a.state === "exited" || a.state === "stopped") return a.reported ? "review" : "stopped";
+    return "stopped";
+  }
+
+  private taskView(t: Task) {
+    const a = t.current_attempt ? this.db.getAttempt(t.current_attempt) : undefined;
+    const open = a ? this.db.openInteractions(a.id) : [];
+    const messages = a ? this.db.messagesFor(a.id) : [];
+    return {
+      ...t,
+      group: this.groupOf(t, a, open),
+      queuedReason: this.queuedReason(t),
+      attempt: a ? { ...a, seat_token: undefined, connected: !!this.seats.get(a.id)?.conn?.open } : null,
+      attempts: this.db.attemptsFor(t.id).length,
+      open,
+      messages: messages.filter((m) => m.state !== "accepted").slice(-5),
+      report: a ? this.db.latestReport(a.id) ?? null : null,
+      checks: a ? this.db.latestChecks(a.id) : [],
+    };
+  }
+
+  board() {
+    const all = this.db.listTasks();
+    const tasks = all.filter((t) => t.role !== "lead").map((t) => this.taskView(t));
+    const leadTask = all.find((t) => t.role === "lead");
+    const { internalToken: _secret, ...stored } = this.db.settings();
+    return { repo: this.repo, settings: { ...DEFAULTS, ...stored }, lead: leadTask ? this.taskView(leadTask) : null, tasks, candidates: this.db.listCandidates() };
+  }
+
+  /** The seat folder (terminal log and composed config) of an attempt. */
+  seatDir(attemptId: string): string {
+    return path.join(this.paths.seats, attemptId);
+  }
+
+  /** True if this file exists inside the fleet's blob store and some recorded snapshot refers to it. */
+  blobVisible(hash: string): boolean {
+    return /^[a-f0-9]{64}$/.test(hash) && fs.existsSync(path.join(this.paths.blobs, hash)) && this.db.personaReferences(hash);
+  }
+}

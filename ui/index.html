@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wisdom Fleet</title>
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <div class="brand">Wisdom Fleet <span id="repo" class="muted"></span></div>
+    <div class="actions">
+      <button id="btn-new" class="primary">New task</button>
+      <button id="btn-land">Land…</button>
+      <button id="btn-settings">Settings</button>
+    </div>
+  </header>
+  <main>
+    <section id="board" aria-label="Board"></section>
+    <section id="detail" aria-label="Task detail">
+      <div class="empty">Select a task, or add one with <b>New task</b>.</div>
+    </section>
+  </main>
+
+  <dialog id="dlg-new">
+    <form method="dialog" id="form-new">
+      <h2>New task</h2>
+      <label>What should the agent do?<textarea name="prompt" rows="6" required placeholder="Add a password reset flow to the login page."></textarea></label>
+      <label>Acceptance criteria <span class="muted">(one per line; the fleet checks the worker's report against them)</span><textarea name="criteria" rows="4" placeholder="Reset link is emailed&#10;Link expires after 1 hour&#10;Tests cover the expiry"></textarea></label>
+      <div class="row">
+        <label>Title <span class="muted">(optional)</span><input name="title"></label>
+        <label>Base branch <span class="muted">(default: current)</span><input name="base"></label>
+      </div>
+      <div class="row">
+        <label>Harness<select name="harness"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="pi">Pi</option></select></label>
+        <label>Model <span class="muted">(optional)</span><input name="model"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="hold"> Hold (don't start yet)</label>
+      <div class="row end"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary">Add task</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-land">
+    <form method="dialog" id="form-land">
+      <h2>Land results</h2>
+      <p class="muted">The fleet commits each chosen attempt, combines them on a separate candidate branch, runs the check on that exact commit, and only then lets you fast-forward the target.</p>
+      <div id="land-list"></div>
+      <div class="row">
+        <label>Check command<input name="check" placeholder="npm test"></label>
+        <label>Target branch <span class="muted">(default: the task's base)</span><input name="target"></label>
+      </div>
+      <div class="row end"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary">Build candidate</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-settings">
+    <form method="dialog" id="form-settings">
+      <h2>Settings</h2>
+      <div id="settings-fields"></div>
+      <div class="row end"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary">Save</button></div>
+    </form>
+  </dialog>
+
+  <div id="toast" role="status"></div>
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
