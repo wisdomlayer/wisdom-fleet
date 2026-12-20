@@ -134,9 +134,15 @@ export const codex: HarnessAdapter = {
       "-c", "mcp_servers.fleet.startup_timeout_sec=30",
     ];
     if (plan.model) flags.push("-m", plan.model);
+    const headless = !!plan.headless;
     if (boxed) {
       // The container is the boundary: no approvals, no nested Codex sandbox, and the fleet's own session hooks run untrusted-by-hash.
       flags.push("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust");
+    } else if (headless) {
+      // Nobody can answer an approval in a headless run: Codex's own sandbox keeps it to the worktree,
+      // a command it blocks fails back to the model, and there is no terminal to trust hooks in.
+      // (`exec resume` takes neither -s nor -a, so both go in -c.)
+      flags.push("-c", `sandbox_mode=${toToml(plan.setting("codexSandbox") || "workspace-write")}`, "-c", `approval_policy="never"`, "--dangerously-bypass-hook-trust");
     } else {
       const sandbox = plan.setting("codexSandbox");
       if (sandbox) flags.push("-s", sandbox);
@@ -145,23 +151,30 @@ export const codex: HarnessAdapter = {
       if (plan.setting("codexHookTrust") === "bypass") flags.push("--dangerously-bypass-hook-trust");
     }
     const resuming = plan.resume && !!plan.sessionId;
-    const args = [...cmd.args, ...(resuming ? ["resume", ...flags, plan.sessionId!] : flags)];
-    if (plan.firstPrompt) args.push(plan.firstPrompt);
+    let args: string[];
+    if (headless) {
+      // codex exec [resume <id>] --json … - : the prompt comes on stdin ("-").
+      args = [...cmd.args, "exec", ...(resuming ? ["resume"] : []), "--json", ...flags, ...(resuming ? [plan.sessionId!] : []), "-"];
+    } else {
+      args = [...cmd.args, ...(resuming ? ["resume", ...flags, plan.sessionId!] : flags)];
+      if (plan.firstPrompt) args.push(plan.firstPrompt);
+    }
     const hooksText = hookFlags(plan.repo, worktreeSeat, boxed).filter((_, i) => i % 2 === 1).join("\n");
     return {
       command: cmd.command,
       args,
       env: { ...plan.fleetEnv, ...(boxed ? homeEnv("codex") : {}) },
-      promptInArgs: !!plan.firstPrompt,
+      ...(headless ? { stdin: plan.prompt ?? "" } : {}),
+      promptInArgs: !headless && !!plan.firstPrompt,
       launchSources: [
         { kind: "launch", scope: "fleet", label: "Fleet instructions (-c developer_instructions)", text: plan.instructions },
-        { kind: "launch", scope: "fleet", label: "Launch command", text: `${path.basename(cmd.command)} ${displayArgs(args.slice(cmd.args.length, plan.firstPrompt ? -1 : undefined))}` },
+        { kind: "launch", scope: "fleet", label: "Launch command", text: `${path.basename(cmd.command)} ${displayArgs(args.slice(cmd.args.length, !headless && plan.firstPrompt ? -1 : undefined))}` },
         { kind: "hooks", scope: "fleet", label: "Seat hooks (-c hooks.*)", text: hooksText },
         { kind: "mcp", scope: "fleet", label: "Seat MCP server (-c mcp_servers.fleet)", text: `command = ${boxed ? "node" : process.execPath}\nargs = ${boxed ? `${IN.src}/bridge.ts` : path.join(SRC_DIR, "bridge.ts")}\nenv = FLEET_URL, FLEET_TOKEN, FLEET_ATTEMPT, FLEET_ROLE, FLEET_HARNESS` },
       ],
       notes: [
         ...(boxed ? ["runs in a sandbox without approvals; the repo's own Codex hooks run on the host"] : worktreeSeat ? ["carries the repo's .codex/hooks.json into the worktree as session flags"] : []),
-        ...(plan.firstPrompt ? ["first message passed on the command line: Codex starts its session only on a prompt"] : []),
+        ...(headless ? ["headless (codex exec): one process per turn, prompt on stdin"] : plan.firstPrompt ? ["first message passed on the command line: Codex starts its session only on a prompt"] : []),
       ],
     };
   },

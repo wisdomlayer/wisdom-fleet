@@ -141,3 +141,19 @@ test("sandbox.env: values, quotes, comments, and empty values taken from the dae
   box.writeEnvFile(f, { K: "v", BAD: "a\nb" });
   assert.equal(fs.readFileSync(f, "utf8"), "K=v\n", "multi-line values never reach an env file");
 });
+
+test("removing a task deletes the logins copied into its private home, and nothing else", () => {
+  const h = tmpDir("home");
+  const put = (...p: string[]) => {
+    fs.mkdirSync(path.join(h, ...p.slice(0, -1)), { recursive: true });
+    fs.writeFileSync(path.join(h, ...p), "x");
+  };
+  put(".claude", ".credentials.json");
+  put(".codex", "auth.json");
+  put(".pi", "agent", "auth.json");
+  put(".claude", "projects", "s.jsonl");
+  assert.equal(box.forgetLogins(h).length, 3);
+  assert.ok(!fs.existsSync(path.join(h, ".codex", "auth.json")));
+  assert.ok(fs.existsSync(path.join(h, ".claude", "projects", "s.jsonl")), "the session transcript stays");
+  assert.deepEqual(box.forgetLogins(h), []);
+});

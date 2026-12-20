@@ -8,7 +8,7 @@ import path from "node:path";
 import { shortId, type Candidate } from "./db.ts";
 import type { Fleet } from "./fleet.ts";
 import * as g from "./git.ts";
-import { containerName, removeContainer, runtimeFrom } from "./sandbox.ts";
+import { containerName, forgetLogins, removeContainer, runtimeFrom } from "./sandbox.ts";
 
 const LIVE = ["starting", "idle", "working"];
 
@@ -198,6 +198,7 @@ export async function removeTask(fleet: Fleet, taskId: string, opts: { force?: b
   for (const a of fleet.db.attemptsFor(task.id)) {
     const rt = runtimeFrom(a.sandbox ?? "");
     if (rt) await removeContainer(rt, containerName(a.id)); // the sandbox and everything the agent started in it
+    forgetLogins(path.join(fleet.paths.seats, a.id, "home")); // copies of your logins do not outlive the task
   }
   for (const p of preview) {
     // Only folders the fleet created under its own worktrees folder are ever removed.

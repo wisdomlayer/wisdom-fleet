@@ -11,7 +11,7 @@
   <header>
     <div class="brand">Wisdom Fleet <span id="repo" class="muted"></span></div>
     <div class="actions">
-      <button id="btn-new" class="primary">New task</button>
+      <button id="btn-new" class="primary" title="You talk to the lead; it creates tasks and runs the workers">Ask the lead</button>
       <button id="btn-land">Land…</button>
       <button id="btn-settings">Settings</button>
     </div>
@@ -19,27 +19,9 @@
   <main>
     <section id="board" aria-label="Board"></section>
     <section id="detail" aria-label="Task detail">
-      <div class="empty">Select a task, or add one with <b>New task</b>.</div>
+      <div class="empty">Select a task, or give the lead work with <b>Ask the lead</b>.</div>
     </section>
   </main>
-
-  <dialog id="dlg-new">
-    <form method="dialog" id="form-new">
-      <h2>New task</h2>
-      <label>What should the agent do?<textarea name="prompt" rows="6" required placeholder="Add a password reset flow to the login page."></textarea></label>
-      <label>Acceptance criteria <span class="muted">(one per line; the fleet checks the worker's report against them)</span><textarea name="criteria" rows="4" placeholder="Reset link is emailed&#10;Link expires after 1 hour&#10;Tests cover the expiry"></textarea></label>
-      <div class="row">
-        <label>Title <span class="muted">(optional)</span><input name="title"></label>
-        <label>Base branch <span class="muted">(default: current)</span><input name="base"></label>
-      </div>
-      <div class="row">
-        <label>Harness<select name="harness"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="pi">Pi</option></select></label>
-        <label>Model <span class="muted">(optional)</span><input name="model"></label>
-      </div>
-      <label class="check"><input type="checkbox" name="hold"> Hold (don't start yet)</label>
-      <div class="row end"><button value="cancel" formnovalidate>Cancel</button><button value="ok" class="primary">Add task</button></div>
-    </form>
-  </dialog>
 
   <dialog id="dlg-land">
     <form method="dialog" id="form-land">

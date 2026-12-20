@@ -100,12 +100,17 @@ export const claude: HarnessAdapter = {
     const cmd = boxed ? { command: "claude", args: [] as string[] } : this.command(plan.setting);
     const seen = (f: string) => (boxed ? inSeat(f, plan.seatDir) : f);
     if (!plan.sessionId) throw new Error("Claude Code needs a session id from the fleet");
+    const headless = !!plan.headless;
     const args = [
       ...cmd.args,
+      // A headless worker: one turn per process, events as JSON lines, the prompt on stdin.
+      ...(headless ? ["-p", "--output-format", "stream-json", "--verbose"] : []),
       ...(plan.resume ? ["--resume", plan.sessionId] : ["--session-id", plan.sessionId]),
       "--settings", seen(settingsFile),
       "--mcp-config", seen(mcpFile),
-      ...(plan.role === "lead" ? ["--allowedTools", "mcp__fleet", "--disallowedTools", ...LEAD_DENIED] : ["--allowedTools", "mcp__fleet__ask_human", "mcp__fleet__report"]),
+      ...(plan.role === "lead"
+        ? ["--allowedTools", "mcp__fleet", "--disallowedTools", ...LEAD_DENIED]
+        : ["--allowedTools", "mcp__fleet__ask_human", "mcp__fleet__report", ...(headless ? ["--disallowedTools", "AskUserQuestion"] : [])]),
       "--append-system-prompt", plan.instructions,
     ];
     if (plan.model) args.push("--model", plan.model);
@@ -116,6 +121,7 @@ export const claude: HarnessAdapter = {
       command: cmd.command,
       args,
       env: { ...plan.fleetEnv, MCP_TOOL_TIMEOUT: "86400000", ...(boxed ? homeEnv("claude") : {}) },
+      ...(headless ? { stdin: plan.prompt ?? "" } : {}),
       promptInArgs: false,
       launchSources: [
         { kind: "launch", scope: "fleet", label: "Fleet instructions (--append-system-prompt)", text: plan.instructions },

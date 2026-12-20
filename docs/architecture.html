@@ -8,11 +8,13 @@
   :root {
     --bg: #f4f3ef; --card: #ffffff; --ink: #1c1c1f; --muted: #66666d; --line: #8a8a93; --edge: #d6d4cd;
     --proc: #eef1fb; --proc-s: #6b7fd1; --seat: #fbf4e6; --seat-s: #c99a3c; --store: #edf6f0; --store-s: #4f9a6c;
+    --lead: #f3ecfa; --lead-s: #9a6bc9; --box: #e9f5f7; --box-s: #3d8f9e;
     --ext: #f2f2f2; --ext-s: #9a9aa2; --accent: #3555c9; --warn: #b4540a;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #141416; --card: #1c1c20; --ink: #ececef; --muted: #a0a0a8; --line: #8c8c96; --edge: #2e2e34;
       --proc: #1f2438; --proc-s: #7d8fe0; --seat: #2e2616; --seat-s: #c99a3c; --store: #16281e; --store-s: #5fb282;
+      --lead: #2a2136; --lead-s: #b48ee0; --box: #15282c; --box-s: #5fb3c2;
       --ext: #24242a; --ext-s: #6c6c75; --accent: #8ea4ff; --warn: #f0a868; }
   }
   * { box-sizing: border-box; }
@@ -31,21 +33,27 @@
   .cap { font-size: 12px; font-weight: 650; fill: var(--muted); letter-spacing: .02em; }
   .proc { fill: var(--proc); stroke: var(--proc-s); stroke-width: 1.3; }
   .seat { fill: var(--seat); stroke: var(--seat-s); stroke-width: 1.3; }
+  .lead { fill: var(--lead); stroke: var(--lead-s); stroke-width: 1.3; }
+  .box { fill: var(--box); stroke: var(--box-s); stroke-width: 1.3; }
   .store { fill: var(--store); stroke: var(--store-s); stroke-width: 1.3; }
   .ext { fill: var(--ext); stroke: var(--ext-s); stroke-width: 1.2; }
   .inner { fill: var(--card); stroke: var(--edge); stroke-width: 1.1; }
   .frame { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 6 5; }
+  .boxframe { fill: none; stroke: var(--box-s); stroke-width: 1.4; stroke-dasharray: 6 5; }
   .ghost { fill: var(--seat); stroke: var(--seat-s); stroke-width: 1; opacity: .45; }
   .w { fill: none; stroke: var(--line); stroke-width: 1.5; }
   .w.dash { stroke-dasharray: 5 4; }
+  .w.no { stroke: var(--warn); stroke-dasharray: 4 4; }
   .life { stroke: var(--edge); stroke-width: 1.4; stroke-dasharray: 4 4; }
   .badge circle { fill: var(--accent); }
   .badge text { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
   .note { font-size: 11.5px; font-style: italic; fill: var(--muted); }
+  .warn { font-size: 12px; font-weight: 650; fill: var(--warn); }
   table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 14px; }
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--edge); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; }
   td.n { width: 34px; } td.n span { display: inline-block; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; text-align: center; line-height: 20px; }
+  td.k { width: 230px; font-weight: 600; }
   code { font: 12.5px ui-monospace, Consolas, monospace; }
   .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-top: 10px; }
   .legend i { display: inline-block; width: 14px; height: 11px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
@@ -54,250 +62,489 @@
 <body>
 <main>
   <h1>Wisdom Fleet · technical architecture</h1>
-  <p class="sub">As built in <code>src/</code> on 20 Dec 2026 (milestone 1). Windows-native, Node 24, no agent SDK: the fleet drives unmodified interactive <code>claude</code> processes and reads Wisdom through its CLI.</p>
+  <p class="sub">As built in <code>src/</code> on 21 Dec 2026: a lead, three harnesses (Claude Code, Codex, Pi), persona tracking, and Docker/Podman sandboxes with network and resource choices. No agent SDK. You talk only to the lead, an interactive harness in a pseudo-terminal. Workers are headless: each message runs one turn of the unmodified harness in print mode. The fleet reads Wisdom through its CLI.</p>
 
   <!-- ============================================================ 1. COMPONENTS -->
   <section>
     <h2>1 · Processes, boundaries and connections</h2>
-    <p>Every listener binds 127.0.0.1. Seats are separate detached processes, so stopping the daemon leaves agents running; the next daemon reattaches from <code>seat.json</code>.</p>
-    <svg viewBox="0 0 1360 800" role="img" aria-label="Component diagram">
+    <p>Every listener binds 127.0.0.1. Seats are separate detached processes, so stopping the daemon leaves agents running; the next daemon reattaches from <code>seat.json</code>. Each seat authenticates with its own token.</p>
+    <svg viewBox="0 0 1360 900" role="img" aria-label="Component diagram">
       <defs>
         <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
       </defs>
 
-      <!-- machine boundary -->
-      <rect class="frame" x="10" y="10" width="1222" height="780" rx="14"/>
+      <rect class="frame" x="10" y="10" width="1222" height="880" rx="14"/>
       <text class="cap" x="26" y="34">DEVELOPER MACHINE · 127.0.0.1 ONLY</text>
 
       <!-- state directory -->
-      <rect class="store" x="30" y="60" width="240" height="270" rx="10"/>
-      <text class="t" x="46" y="84">Fleet state on disk</text>
-      <text class="m" x="46" y="106">~/.wisdom-fleet/&lt;repo&gt;-&lt;hash&gt;/</text>
-      <text class="m" x="56" y="130">fleet.sqlite</text>
-      <text class="m" x="56" y="150">daemon.json · daemon.log</text>
-      <text class="m" x="56" y="170">worktrees/&lt;task&gt;-&lt;n&gt;/</text>
-      <text class="m" x="56" y="190">candidates/&lt;id&gt;/</text>
-      <text class="m" x="56" y="210">seats/&lt;attempt&gt;/</text>
-      <text class="m" x="72" y="230">seat.json  (port, token, pid)</text>
-      <text class="m" x="72" y="250">settings.json · mcp.json</text>
-      <text class="m" x="72" y="270">seat-config.json</text>
-      <text class="m" x="72" y="290">terminal.log</text>
-      <text class="l" x="46" y="316">nothing is written into your repo</text>
+      <rect class="store" x="30" y="52" width="240" height="328" rx="10"/>
+      <text class="t" x="46" y="76">Fleet state on disk</text>
+      <text class="m" x="46" y="98">~/.wisdom-fleet/&lt;repo&gt;-&lt;hash&gt;/</text>
+      <text class="m" x="56" y="120">fleet.sqlite · daemon.log</text>
+      <text class="m" x="56" y="138">worktrees/&lt;task&gt;-&lt;n&gt;/</text>
+      <text class="m" x="56" y="156">candidates/&lt;id&gt;/</text>
+      <text class="m" x="56" y="174">blobs/  persona copies</text>
+      <text class="m" x="56" y="192">seats/&lt;attempt&gt;/</text>
+      <text class="m" x="72" y="210">seat.json  port, token</text>
+      <text class="m" x="72" y="228">agent/  settings, mcp</text>
+      <text class="m" x="72" y="246">home/  sandbox HOME</text>
+      <text class="m" x="72" y="264">exec.env  sandbox env</text>
+      <text class="m" x="72" y="282">terminal.log · stream.ndjson</text>
+      <text class="m" x="46" y="308">~/.wisdom-fleet/sandbox.env</text>
+      <text class="l" x="46" y="326">keys for sandboxed harnesses</text>
+      <text class="l" x="46" y="360">nothing is written into your repo</text>
 
       <!-- clients -->
-      <rect class="ext" x="30" y="392" width="240" height="88" rx="10"/>
-      <text class="t" x="46" y="416">Web board (browser)</text>
-      <text class="l" x="46" y="438">ui/app.js · xterm.js</text>
-      <text class="l" x="46" y="456">fetch + 2× EventSource</text>
+      <rect class="ext" x="30" y="400" width="240" height="80" rx="10"/>
+      <text class="t" x="46" y="424">Web board (browser)</text>
+      <text class="l" x="46" y="444">ui/app.js · xterm.js (lead)</text>
+      <text class="l" x="46" y="462">fetch + 2× EventSource</text>
 
-      <rect class="ext" x="30" y="498" width="240" height="78" rx="10"/>
+      <rect class="ext" x="30" y="498" width="240" height="76" rx="10"/>
       <text class="t" x="46" y="522">fleet CLI</text>
-      <text class="m" x="46" y="543">bin/fleet.mjs → src/cli.ts</text>
-      <text class="l" x="46" y="562">port from daemon.json</text>
+      <text class="m" x="46" y="542">bin/fleet.mjs → src/cli.ts</text>
+      <text class="l" x="46" y="560">port from daemon.json</text>
+
+      <rect class="box" x="30" y="596" width="240" height="104" rx="10"/>
+      <text class="t" x="46" y="620">Docker or Podman</text>
+      <text class="l" x="46" y="640">optional · fleet config sandbox docker</text>
+      <text class="m" x="46" y="660">fleet-&lt;attempt&gt; containers</text>
+      <text class="m" x="46" y="680">wisdom-fleet-proxy (allowlist)</text>
 
       <!-- daemon -->
-      <rect class="proc" x="330" y="40" width="430" height="520" rx="12"/>
+      <rect class="proc" x="330" y="40" width="430" height="660" rx="12"/>
       <text class="cap" x="346" y="64">FLEET DAEMON · node src/cli.ts daemon run</text>
 
-      <rect class="inner" x="350" y="78" width="390" height="54" rx="8"/>
-      <text class="t" x="364" y="100">seats.ts</text>
-      <text class="l" x="364" y="120">launchSeat (detached spawn) · SeatConnection (TCP client)</text>
+      <rect class="inner" x="350" y="78" width="390" height="46" rx="8"/>
+      <text class="t" x="364" y="98">seats.ts</text>
+      <text class="l" x="364" y="116">launchSeat (detached spawn) · SeatConnection (TCP client)</text>
 
-      <rect class="inner" x="350" y="146" width="390" height="112" rx="8"/>
-      <text class="t" x="364" y="168">fleet.ts · coordinator</text>
-      <text class="l" x="364" y="188">scheduler: maxParallel live attempts, FIFO queue</text>
-      <text class="l" x="364" y="206">attempt state driven by Claude hook events</text>
-      <text class="l" x="364" y="224">inbox (interactions) + long-poll waiters · message queue</text>
-      <text class="l" x="364" y="242">recover(): reattach live seats, else mark exited</text>
+      <rect class="inner" x="350" y="136" width="390" height="112" rx="8"/>
+      <text class="t" x="364" y="158">fleet.ts · coordinator</text>
+      <text class="l" x="364" y="178">scheduler: maxParallel live workers, FIFO queue</text>
+      <text class="l" x="364" y="196">attempt state from hook events, one shape for every harness</text>
+      <text class="l" x="364" y="214">inbox + long-poll waiters · a worker turn per message</text>
+      <text class="l" x="364" y="232">[fleet] notices to the lead · recover() on restart</text>
 
-      <rect class="inner" x="350" y="272" width="190" height="80" rx="8"/>
-      <text class="t" x="364" y="294">checks.ts · wisdom.ts</text>
-      <text class="l" x="364" y="314">staleCheck · claimsCheck</text>
-      <text class="l" x="364" y="332">parse glance / open text</text>
+      <rect class="inner" x="350" y="258" width="390" height="70" rx="8"/>
+      <text class="t" x="364" y="280">harness/ · claude · codex · pi adapters</text>
+      <text class="l" x="364" y="298">start and resume flags · event delivery · MCP config</text>
+      <text class="l" x="364" y="316">which files shape each harness (persona sources)</text>
 
-      <rect class="inner" x="550" y="272" width="190" height="80" rx="8"/>
-      <text class="t" x="564" y="294">land.ts · git.ts</text>
-      <text class="l" x="564" y="314">candidate merge + check</text>
-      <text class="l" x="564" y="332">ff-only / update-ref CAS</text>
+      <rect class="inner" x="350" y="340" width="190" height="66" rx="8"/>
+      <text class="t" x="364" y="362">checks.ts · wisdom.ts</text>
+      <text class="l" x="364" y="380">staleCheck · claimsCheck</text>
+      <text class="l" x="364" y="396">parse glance / open text</text>
 
-      <rect class="store" x="350" y="366" width="390" height="66" rx="8"/>
-      <text class="t" x="364" y="388">fleet.sqlite · node:sqlite, WAL</text>
-      <text class="m" x="364" y="408">tasks attempts interactions messages</text>
-      <text class="m" x="364" y="424">reports events checks candidates settings</text>
+      <rect class="inner" x="550" y="340" width="190" height="66" rx="8"/>
+      <text class="t" x="564" y="362">land.ts · git.ts</text>
+      <text class="l" x="564" y="380">candidate merge + check</text>
+      <text class="l" x="564" y="396">ff-only / update-ref CAS</text>
 
-      <rect class="inner" x="350" y="446" width="390" height="98" rx="8"/>
-      <text class="t" x="364" y="468">server.ts · node:http :7480</text>
-      <text class="l" x="364" y="488">/api/*  operator: x-fleet-client header + local Origin</text>
-      <text class="l" x="364" y="506">/internal/*  seats: Bearer token (per-daemon secret)</text>
-      <text class="l" x="364" y="524">SSE: /api/events · /api/attempts/:id/terminal</text>
+      <rect class="inner" x="350" y="418" width="390" height="56" rx="8"/>
+      <text class="t" x="364" y="440">persona.ts · lead.ts · tools.ts</text>
+      <text class="l" x="364" y="460">persona snapshots and diffs · lead instructions and tools</text>
 
-      <!-- seats (stacked = N) -->
-      <rect class="ghost" x="846" y="56" width="380" height="450" rx="12"/>
-      <rect class="ghost" x="838" y="48" width="380" height="450" rx="12"/>
-      <rect class="seat" x="830" y="40" width="380" height="450" rx="12"/>
-      <text class="cap" x="846" y="64">SEAT × N · one per attempt · detached</text>
+      <rect class="store" x="350" y="486" width="390" height="66" rx="8"/>
+      <text class="t" x="364" y="508">fleet.sqlite · node:sqlite, WAL</text>
+      <text class="m" x="364" y="526">tasks attempts interactions messages reports</text>
+      <text class="m" x="364" y="542">events checks candidates personas settings</text>
 
-      <rect class="inner" x="850" y="76" width="340" height="68" rx="8"/>
-      <text class="t" x="864" y="98">seat-host.ts  (tmux stand-in)</text>
-      <text class="l" x="864" y="117">TCP 127.0.0.1:&lt;random&gt; · NDJSON · token</text>
-      <text class="l" x="864" y="134">scrollback 512 KB · terminal.log</text>
+      <rect class="box" x="350" y="564" width="150" height="124" rx="8"/>
+      <text class="t" x="364" y="586">sandbox.ts</text>
+      <text class="l" x="364" y="606">container per attempt</text>
+      <text class="l" x="364" y="624">mounts · git env</text>
+      <text class="l" x="364" y="642">network · limits · proxy</text>
+      <text class="l" x="364" y="660">relays repo hooks</text>
 
-      <rect class="inner" x="850" y="156" width="340" height="38" rx="8"/>
-      <text class="t" x="864" y="180">node-pty → ConPTY</text>
+      <rect class="inner" x="510" y="564" width="230" height="124" rx="8"/>
+      <text class="t" x="524" y="586">server.ts · node:http :7480</text>
+      <text class="l" x="524" y="606">/api/*  header + local Origin</text>
+      <text class="l" x="524" y="624">/internal/*  per-seat HMAC token</text>
+      <text class="l" x="524" y="642">/internal/lead  current lead only</text>
+      <text class="l" x="524" y="660">SSE: events · terminal · output</text>
 
-      <rect class="inner" x="850" y="206" width="340" height="96" rx="8"/>
-      <text class="t" x="864" y="228">claude.exe  · interactive, unmodified</text>
-      <text class="m" x="864" y="248">--session-id &lt;uuid&gt; | --resume &lt;uuid&gt;</text>
-      <text class="m" x="864" y="266">--settings --mcp-config</text>
-      <text class="m" x="864" y="284">--append-system-prompt · cwd=worktree</text>
+      <!-- worker seats (stacked = N) -->
+      <rect class="ghost" x="842" y="28" width="380" height="400" rx="12"/>
+      <rect class="ghost" x="836" y="34" width="380" height="400" rx="12"/>
+      <rect class="seat" x="830" y="40" width="380" height="400" rx="12"/>
+      <text class="cap" x="846" y="64">WORKER SEAT × N · one per attempt · own worktree</text>
 
-      <rect class="inner" x="850" y="314" width="340" height="50" rx="8"/>
-      <text class="t" x="864" y="335">hook.ts  · runs per hook event</text>
-      <text class="l" x="864" y="353">PermissionRequest blocks for your answer</text>
+      <rect class="inner" x="850" y="76" width="340" height="50" rx="8"/>
+      <text class="t" x="864" y="96">seat-host.ts  (tmux stand-in)</text>
+      <text class="l" x="864" y="114">TCP 127.0.0.1:&lt;random&gt; · NDJSON · token · stream file</text>
 
-      <rect class="inner" x="850" y="376" width="340" height="50" rx="8"/>
-      <text class="t" x="864" y="397">bridge.ts · MCP server, stdio JSON-RPC</text>
-      <text class="l" x="864" y="415">tools: ask_human (blocks) · report</text>
+      <rect class="inner" x="850" y="136" width="340" height="32" rx="8"/>
+      <text class="t" x="864" y="157">pipes · one process per turn · no terminal</text>
 
-      <rect class="inner" x="850" y="438" width="340" height="40" rx="8"/>
-      <text class="l" x="864" y="463">Wisdom hook.mjs (from your settings.local.json)</text>
+      <rect class="inner" x="850" y="178" width="340" height="90" rx="8"/>
+      <text class="t" x="864" y="198">claude -p · codex exec · pi -p  (headless)</text>
+      <text class="m" x="864" y="218">resumes its session · prompt on stdin</text>
+      <text class="m" x="864" y="236">JSON events → stream.ndjson</text>
+      <text class="l" x="864" y="256">sandbox: docker exec -i … in fleet-&lt;attempt&gt;</text>
 
-      <!-- model API, outside the machine -->
-      <rect class="ext" x="1248" y="222" width="104" height="62" rx="10"/>
-      <text class="t" x="1300" y="248" text-anchor="middle">Anthropic</text>
-      <text class="l" x="1300" y="267" text-anchor="middle">model API</text>
+      <rect class="inner" x="850" y="278" width="340" height="46" rx="8"/>
+      <text class="t" x="864" y="298">hook.ts · pi-extension.ts</text>
+      <text class="l" x="864" y="316">events in one shape · PermissionRequest waits</text>
+
+      <rect class="inner" x="850" y="334" width="340" height="46" rx="8"/>
+      <text class="t" x="864" y="354">bridge.ts · MCP server, stdio</text>
+      <text class="l" x="864" y="372">worker tools: ask_human (blocks) · report</text>
+
+      <rect class="inner" x="850" y="390" width="340" height="36" rx="8"/>
+      <text class="l" x="864" y="413">Wisdom's own hook (Pi: Wisdom's extension)</text>
+
+      <!-- lead seat -->
+      <rect class="lead" x="830" y="470" width="380" height="206" rx="12"/>
+      <text class="cap" x="846" y="494">LEAD SEAT · one · main checkout · never sandboxed</text>
+      <rect class="inner" x="850" y="506" width="340" height="46" rx="8"/>
+      <text class="t" x="864" y="526">claude · codex · pi  in the main checkout</text>
+      <text class="l" x="864" y="544">interactive in a PTY · the only agent you talk to</text>
+      <rect class="inner" x="850" y="562" width="340" height="100" rx="8"/>
+      <text class="t" x="864" y="582">bridge.ts · lead tools</text>
+      <text class="m" x="864" y="602">fleet_status create_task control_task</text>
+      <text class="m" x="864" y="620">message_worker read_worker answer_worker</text>
+      <text class="m" x="864" y="638">worker_result worker_diff worker_persona</text>
+      <text class="m" x="864" y="654">prepare_landing</text>
+
+      <!-- model APIs -->
+      <rect class="ext" x="1248" y="190" width="104" height="70" rx="10"/>
+      <text class="t" x="1300" y="216" text-anchor="middle">Model APIs</text>
+      <text class="l" x="1300" y="234" text-anchor="middle">each harness's</text>
+      <text class="l" x="1300" y="250" text-anchor="middle">own login</text>
 
       <!-- git -->
-      <rect class="store" x="330" y="600" width="430" height="150" rx="12"/>
-      <text class="t" x="346" y="624">git · your repository</text>
-      <text class="l" x="346" y="646">main checkout + one shared .git object store</text>
-      <text class="m" x="346" y="668">worktree per attempt · fleet/&lt;task&gt;-&lt;n&gt;</text>
-      <text class="m" x="346" y="688">candidate worktree · fleet/candidate-&lt;id&gt;</text>
-      <text class="l" x="346" y="710">target ← ff-only to the commit that was checked</text>
-      <text class="l" x="346" y="730">removal lists unmerged / dirty / ignored first</text>
+      <rect class="store" x="330" y="740" width="430" height="134" rx="12"/>
+      <text class="t" x="346" y="764">git · your repository</text>
+      <text class="l" x="346" y="786">main checkout + one shared .git object store</text>
+      <text class="m" x="346" y="806">worktree per worker attempt · fleet/&lt;task&gt;-&lt;n&gt;</text>
+      <text class="m" x="346" y="826">candidate worktree · fleet/candidate-&lt;id&gt;</text>
+      <text class="l" x="346" y="846">target ← ff-only to the commit that was checked</text>
+      <text class="l" x="346" y="864">removal lists unmerged / dirty / ignored first</text>
 
       <!-- wisdom -->
-      <rect class="store" x="830" y="600" width="380" height="150" rx="12"/>
-      <text class="t" x="846" y="624">Wisdom  (separate tool)</text>
-      <text class="m" x="846" y="646">&lt;repo&gt;/.wisdom/  append-only ledger</text>
-      <text class="l" x="846" y="668">records every seat session via its own hooks</text>
-      <text class="m" x="846" y="690">glance · open --from --at · --commit</text>
-      <text class="l" x="846" y="712">its own background service</text>
-      <text class="l" x="846" y="732">the fleet only reads it, never writes</text>
+      <rect class="store" x="830" y="740" width="380" height="134" rx="12"/>
+      <text class="t" x="846" y="764">Wisdom  (separate tool)</text>
+      <text class="m" x="846" y="786">&lt;repo&gt;/.wisdom/  append-only ledger</text>
+      <text class="l" x="846" y="806">records each seat session through its own hooks</text>
+      <text class="m" x="846" y="826">glance · open --from --at · --commit</text>
+      <text class="l" x="846" y="846">its own background service</text>
+      <text class="l" x="846" y="864">the fleet reads it, never writes</text>
 
       <!-- wires -->
-      <path class="w" d="M270,462 L350,462" marker-start="url(#a)" marker-end="url(#a)"/>
-      <path class="w" d="M270,532 L350,532" marker-end="url(#a)"/>
-      <path class="w" d="M740,105 L850,105" marker-start="url(#a)" marker-end="url(#a)"/>
-      <path class="w" d="M850,339 L795,339 L795,478 L740,478" marker-end="url(#a)"/>
-      <path class="w" d="M850,401 L810,401 L810,510 L740,510" marker-end="url(#a)"/>
-      <path class="w" d="M1030,478 L1030,600" marker-end="url(#a)"/>
-      <path class="w" d="M620,560 L620,600" marker-end="url(#a)"/>
-      <path class="w" d="M880,490 L880,575 L780,575 L780,640 L760,640" marker-end="url(#a)"/>
-      <path class="w" d="M450,560 L450,585 L305,585 L305,772 L1110,772 L1110,750" marker-end="url(#a)"/>
-      <path class="w dash" d="M1190,253 L1248,253" marker-end="url(#a)"/>
+      <path class="w" d="M270,440 L330,440" marker-start="url(#a)" marker-end="url(#a)"/>
+      <path class="w" d="M270,536 L330,536" marker-end="url(#a)"/>
+      <path class="w" d="M350,640 L270,640" marker-end="url(#a)"/>
+      <path class="w" d="M740,101 L850,101" marker-start="url(#a)" marker-end="url(#a)"/>
+      <path class="w" d="M850,300 L790,300 L790,612 L740,612" marker-end="url(#a)"/>
+      <path class="w" d="M850,357 L805,357 L805,640 L740,640" marker-end="url(#a)"/>
+      <path class="w" d="M850,610 L820,610 L820,668 L740,668" marker-end="url(#a)"/>
+      <path class="w" d="M1190,408 L1227,408 L1227,800 L1210,800" marker-end="url(#a)"/>
+      <path class="w" d="M545,700 L545,740" marker-end="url(#a)"/>
+      <path class="w" d="M700,700 L700,720 L1000,720 L1000,740" marker-end="url(#a)"/>
+      <path class="w dash" d="M1190,223 L1248,223" marker-end="url(#a)"/>
 
       <!-- badges -->
-      <g class="badge"><circle cx="310" cy="462" r="10"/><text x="310" y="462">1</text></g>
-      <g class="badge"><circle cx="310" cy="532" r="10"/><text x="310" y="532">2</text></g>
-      <g class="badge"><circle cx="795" cy="105" r="10"/><text x="795" y="105">3</text></g>
-      <g class="badge"><circle cx="795" cy="405" r="10"/><text x="795" y="405">4</text></g>
-      <g class="badge"><circle cx="810" cy="455" r="10"/><text x="810" y="455">5</text></g>
-      <g class="badge"><circle cx="1030" cy="545" r="10"/><text x="1030" y="545">6</text></g>
-      <g class="badge"><circle cx="620" cy="580" r="10"/><text x="620" y="580">7</text></g>
-      <g class="badge"><circle cx="880" cy="535" r="10"/><text x="880" y="535">8</text></g>
-      <g class="badge"><circle cx="700" cy="772" r="10"/><text x="700" y="772">9</text></g>
-      <g class="badge"><circle cx="1219" cy="253" r="10"/><text x="1219" y="253">10</text></g>
+      <g class="badge"><circle cx="300" cy="440" r="10"/><text x="300" y="440">1</text></g>
+      <g class="badge"><circle cx="300" cy="536" r="10"/><text x="300" y="536">2</text></g>
+      <g class="badge"><circle cx="795" cy="101" r="10"/><text x="795" y="101">3</text></g>
+      <g class="badge"><circle cx="790" cy="460" r="10"/><text x="790" y="460">4</text></g>
+      <g class="badge"><circle cx="805" cy="510" r="10"/><text x="805" y="510">5</text></g>
+      <g class="badge"><circle cx="772" cy="668" r="10"/><text x="772" y="668">6</text></g>
+      <g class="badge"><circle cx="1227" cy="600" r="10"/><text x="1227" y="600">7</text></g>
+      <g class="badge"><circle cx="545" cy="720" r="10"/><text x="545" y="720">8</text></g>
+      <g class="badge"><circle cx="850" cy="720" r="10"/><text x="850" y="720">9</text></g>
+      <g class="badge"><circle cx="1219" cy="223" r="10"/><text x="1219" y="223">10</text></g>
+      <g class="badge"><circle cx="300" cy="640" r="10"/><text x="300" y="640">11</text></g>
     </svg>
 
     <table>
       <tr><th></th><th>Connection</th><th>Transport and contract</th></tr>
-      <tr><td class="n"><span>1</span></td><td>Web board ↔ daemon</td><td>HTTP <code>/api/*</code> JSON; writes need <code>x-fleet-client: 1</code> and a local Origin (no CORS is ever granted). SSE <code>/api/events</code> (debounced change pings) and <code>/api/attempts/:id/terminal</code> (base64 PTY output; the daemon opens its own TCP connection to the seat per viewer). Keystrokes go back as <code>POST /api/attempts/:id/input</code>.</td></tr>
+      <tr><td class="n"><span>1</span></td><td>Web board ↔ daemon</td><td>HTTP <code>/api/*</code> JSON; writes need <code>x-fleet-client: 1</code> and a local Origin (no CORS is ever granted). SSE <code>/api/events</code> (debounced change pings) and <code>/api/attempts/:id/terminal</code> (base64 PTY output; the daemon opens its own TCP connection to the seat per viewer). Keystrokes go back as <code>POST /api/attempts/:id/input</code>, to the lead only. A worker's <code>/api/attempts/:id/output</code> streams its turns as readable lines from <code>stream.ndjson</code>. Messages to a worker, answers to its requests, keystrokes and <code>POST /api/tasks</code> are refused (403): that conversation goes through the lead.</td></tr>
       <tr><td class="n"><span>2</span></td><td>fleet CLI → daemon</td><td>Same <code>/api/*</code>; finds the port in <code>daemon.json</code>. <code>daemon stop</code> calls <code>/api/shutdown</code> and kills only the daemon pid, never its tree.</td></tr>
-      <tr><td class="n"><span>3</span></td><td>daemon ↔ seat host</td><td>Spawn detached (<code>windowsHide</code>), then TCP NDJSON with the token from <code>seat.json</code>: <code>hello · in · resize · kill</code> ⇄ <code>out · exit</code>. Scrollback replays on hello. On socket loss: 5 reconnect tries, then exited if the pid is gone.</td></tr>
-      <tr><td class="n"><span>4</span></td><td>hook.ts → daemon</td><td><code>POST /internal/hooks</code> with Bearer token (2.5 s timeout, exit 0 on failure so the agent never breaks). <code>PermissionRequest</code> opens an approval keyed by <code>tool_use_id</code> and long-polls <code>/internal/interactions/:id/wait</code>; prints the allow/deny decision, or nothing to hand the prompt back to the terminal.</td></tr>
-      <tr><td class="n"><span>5</span></td><td>bridge.ts → daemon</td><td>Started by Claude from <code>mcp.json</code>. <code>ask_human</code> opens a question and blocks on the same long-poll; <code>report</code> posts <code>/internal/reports</code>, which triggers verification.</td></tr>
-      <tr><td class="n"><span>6</span></td><td>Wisdom hook → ledger</td><td>Wisdom's own hook, merged into each seat's <code>--settings</code> from your <code>settings.local.json</code>, so worktree sessions land in the main repo's ledger under the fleet-chosen session ID.</td></tr>
-      <tr><td class="n"><span>7</span></td><td>daemon → git</td><td><code>execFile git</code>: worktree add/remove, diff through a temporary index (the attempt's index is untouched), commit, <code>merge --no-ff</code> on the candidate, then <code>merge --ff-only</code> or <code>update-ref new old</code>.</td></tr>
-      <tr><td class="n"><span>8</span></td><td>claude → worktree</td><td>The agent's cwd; it edits files only there. Trust comes from the main repo (Claude maps a linked worktree to its main worktree).</td></tr>
+      <tr><td class="n"><span>3</span></td><td>daemon ↔ seat host</td><td>Spawn detached (<code>windowsHide</code>), then TCP NDJSON with the token from <code>seat.json</code>: <code>hello · in · resize · kill</code> ⇄ <code>out · exit</code>. Scrollback replays on hello. On socket loss: 5 reconnect tries, then exited if the pid is gone. The lead's seat host owns a PTY; a worker's runs one turn with pipes (prompt on stdin, stdout to <code>stream.ndjson</code>, stderr to <code>turn.err.log</code>), and its exit ends the turn.</td></tr>
+      <tr><td class="n"><span>4</span></td><td>events → daemon</td><td>Each adapter delivers its harness's lifecycle events in one shape (Claude Code's hook payload). Claude Code and Codex run <code>hook.ts</code> from session flags; Pi runs the fleet's extension. <code>POST /internal/hooks</code> carries the seat's id and its token (an HMAC of the daemon's secret). <code>PermissionRequest</code> opens an approval keyed by <code>tool_use_id</code> and long-polls <code>/internal/interactions/:id/wait</code>. For a sandboxed seat the daemon first runs the repo's own hooks on the host (section 4).</td></tr>
+      <tr><td class="n"><span>5</span></td><td>worker bridge → daemon</td><td>Started by the harness from its MCP config. <code>ask_human</code> opens a question (the lead sees it first, if one is running) and blocks on the same long-poll; <code>report</code> posts <code>/internal/reports</code>, which triggers verification.</td></tr>
+      <tr><td class="n"><span>6</span></td><td>lead bridge → daemon</td><td><code>POST /internal/lead</code>: only the current lead's token passes (403 otherwise). The tools run in the daemon: create, start, stop and resume tasks, send messages to workers (each runs a turn), read their Wisdom sessions, answer their requests, build landing candidates.</td></tr>
+      <tr><td class="n"><span>7</span></td><td>Wisdom → ledger</td><td>Claude Code: Wisdom's hook from your <code>settings.local.json</code>, merged into each seat's <code>--settings</code>. Codex: the repo's <code>.codex/hooks.json</code>. Pi: Wisdom's extension, loaded from the main checkout. Worktree sessions land in the main repo's ledger under the fleet-chosen session id.</td></tr>
+      <tr><td class="n"><span>8</span></td><td>daemon → git</td><td><code>execFile git</code>: worktree add/remove, diff through a temporary index (the attempt's index is untouched), commit, <code>merge --no-ff</code> on the candidate, then <code>merge --ff-only</code> or <code>update-ref new old</code>. Agents edit files only in their own worktree.</td></tr>
       <tr><td class="n"><span>9</span></td><td>daemon → Wisdom CLI</td><td><code>execFile node …/@wisdomlayer/wisdom/dist/src/bin.js</code> (no shell): <code>glance &lt;session&gt;</code>, then <code>open tN --capture</code> per turn, following <code>limited · continue</code> pages with <code>--from/--at</code>. Plain text parsed into calls, patches and recording gaps.</td></tr>
-      <tr><td class="n"><span>10</span></td><td>claude → model API</td><td>Prompts and code leave the machine here, under the developer's own Claude login.</td></tr>
+      <tr><td class="n"><span>10</span></td><td>harness → model API</td><td>Prompts and code leave the machine here, under the developer's own login for each harness. A sandboxed worker in <code>allowlist</code> mode gets here only through the egress proxy.</td></tr>
+      <tr><td class="n"><span>11</span></td><td>sandbox.ts → Docker / Podman</td><td>With <code>sandbox</code> set, each worker attempt gets a container <code>fleet-&lt;attempt&gt;</code> with the chosen network and CPU, memory and process limits. It is created before the first turn, when <code>setupCommand</code> runs inside it. Each turn is a <code>docker exec -i</code>. It is replaced between turns when the settings change, stopped with the attempt and removed with its task. In <code>allowlist</code> mode the daemon also keeps the internal network <code>wisdom-fleet-egress</code> and the proxy container <code>wisdom-fleet-proxy</code>.</td></tr>
     </table>
-    <div class="legend"><span><i style="background:var(--proc);border:1px solid var(--proc-s)"></i>fleet process</span><span><i style="background:var(--seat);border:1px solid var(--seat-s)"></i>seat process tree</span><span><i style="background:var(--store);border:1px solid var(--store-s)"></i>state / storage</span><span><i style="background:var(--ext);border:1px solid var(--ext-s)"></i>client or external</span></div>
+    <div class="legend"><span><i style="background:var(--proc);border:1px solid var(--proc-s)"></i>fleet process</span><span><i style="background:var(--seat);border:1px solid var(--seat-s)"></i>worker seat</span><span><i style="background:var(--lead);border:1px solid var(--lead-s)"></i>lead seat</span><span><i style="background:var(--box);border:1px solid var(--box-s)"></i>sandbox</span><span><i style="background:var(--store);border:1px solid var(--store-s)"></i>state / storage</span><span><i style="background:var(--ext);border:1px solid var(--ext-s)"></i>client or external</span></div>
   </section>
 
-  <!-- ============================================================ 2. SEQUENCE -->
+  <!-- ============================================================ 2. LEAD -->
   <section>
-    <h2>2 · One cycle: message → permission → report → verify</h2>
-    <p>Solid arrows are requests, dashed are returns or pushes. Wisdom's hook records each event in parallel (not drawn).</p>
-    <svg viewBox="0 0 1290 790" role="img" aria-label="Sequence diagram">
+    <h2>2 · The lead and its workers: one to many</h2>
+    <p>You talk only to the lead. Workers never talk to each other, to you, or to the lead directly. Every instruction, question and answer passes through the daemon, which records it.</p>
+    <svg viewBox="0 0 1290 520" role="img" aria-label="Lead and workers">
+      <defs>
+        <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
+      </defs>
+
+      <rect class="ext" x="30" y="190" width="180" height="96" rx="10"/>
+      <text class="t" x="120" y="222" text-anchor="middle">You</text>
+      <text class="l" x="120" y="242" text-anchor="middle">lead's terminal · fleet ask</text>
+      <text class="l" x="120" y="260" text-anchor="middle">board · CLI: controls</text>
+
+      <rect class="lead" x="300" y="170" width="230" height="136" rx="10"/>
+      <text class="t" x="316" y="196">Lead</text>
+      <text class="l" x="316" y="218">one harness session</text>
+      <text class="l" x="316" y="236">main checkout · changes no files</text>
+      <text class="l" x="316" y="254">plans, splits, follows up</text>
+      <text class="l" x="316" y="272">reads workers' sessions in Wisdom</text>
+      <text class="l" x="316" y="290">answers what your goal settles</text>
+
+      <rect class="proc" x="640" y="140" width="250" height="196" rx="10"/>
+      <text class="t" x="656" y="166">Fleet daemon</text>
+      <text class="l" x="656" y="188">the only path between agents</text>
+      <text class="l" x="656" y="210">starts, stops, resumes seats</text>
+      <text class="l" x="656" y="230">runs a worker turn per message</text>
+      <text class="l" x="656" y="250">routes questions and permissions</text>
+      <text class="l" x="656" y="270">verifies reports against Wisdom</text>
+      <text class="l" x="656" y="290">builds landing candidates</text>
+      <text class="l" x="656" y="314">records every step in fleet.sqlite</text>
+
+      <rect class="seat" x="1010" y="50" width="240" height="80" rx="10"/>
+      <text class="t" x="1026" y="76">Worker t1</text>
+      <text class="l" x="1026" y="96">headless · own worktree · Claude Code</text>
+      <text class="l" x="1026" y="114">ask_human · report</text>
+
+      <rect class="seat" x="1010" y="198" width="240" height="80" rx="10"/>
+      <text class="t" x="1026" y="224">Worker t2</text>
+      <text class="l" x="1026" y="244">headless · own worktree · Codex</text>
+      <text class="l" x="1026" y="262">ask_human · report</text>
+
+      <rect class="box" x="1010" y="346" width="240" height="80" rx="10"/>
+      <text class="t" x="1026" y="372">Worker t3</text>
+      <text class="l" x="1026" y="392">headless · in a container</text>
+      <text class="l" x="1026" y="410">ask_human · report · no prompts</text>
+
+      <rect class="store" x="640" y="400" width="250" height="80" rx="10"/>
+      <text class="t" x="656" y="426">Wisdom ledger</text>
+      <text class="l" x="656" y="446">records every seat's session</text>
+      <text class="l" x="656" y="464">the evidence behind each check</text>
+
+      <!-- you ↔ lead -->
+      <path class="w" d="M210,222 L300,222" marker-end="url(#b)"/>
+      <text class="l" x="255" y="214" text-anchor="middle">goal</text>
+      <path class="w dash" d="M300,258 L210,258" marker-end="url(#b)"/>
+      <text class="l" x="255" y="276" text-anchor="middle">asks · tells</text>
+
+      <!-- lead ↔ daemon -->
+      <path class="w" d="M530,208 L640,208" marker-end="url(#b)"/>
+      <text class="l" x="585" y="200" text-anchor="middle">lead tools</text>
+      <path class="w dash" d="M640,266 L530,266" marker-end="url(#b)"/>
+      <text class="l" x="585" y="284" text-anchor="middle">[fleet] notices</text>
+
+      <!-- daemon ↔ workers -->
+      <path class="w" d="M890,180 L950,180 L950,90 L1010,90" marker-start="url(#b)" marker-end="url(#b)"/>
+      <path class="w" d="M890,238 L1010,238" marker-start="url(#b)" marker-end="url(#b)"/>
+      <path class="w" d="M890,296 L950,296 L950,386 L1010,386" marker-start="url(#b)" marker-end="url(#b)"/>
+      <text class="l" x="960" y="150">start · stop · message</text>
+      <text class="l" x="960" y="336">ask_human · report · events</text>
+
+      <!-- no worker-to-worker -->
+      <path class="w no" d="M1265,130 L1265,198"/>
+      <path class="w no" d="M1265,278 L1265,346"/>
+      <text class="warn" x="1258" y="170" text-anchor="end">✕</text>
+      <text class="warn" x="1258" y="318" text-anchor="end">✕</text>
+
+      <!-- you ↔ daemon -->
+      <path class="w" d="M120,286 L120,370 L700,370 L700,336" marker-start="url(#b)" marker-end="url(#b)"/>
+      <text class="l" x="410" y="362" text-anchor="middle">approve a landing · stop, resume, retry, verify · no messages to workers</text>
+
+      <!-- daemon ↔ wisdom, workers → wisdom -->
+      <path class="w" d="M800,336 L800,400" marker-end="url(#b)"/>
+      <text class="l" x="808" y="374">reads</text>
+      <path class="w dash" d="M1130,426 L1130,456 L890,456" marker-end="url(#b)"/>
+      <text class="l" x="1010" y="474" text-anchor="middle">recorded by Wisdom's hooks</text>
+
+      <text class="note" x="1250" y="500" text-anchor="end">no channel between workers, or from you to a worker: it all goes through the lead</text>
+    </svg>
+
+    <table>
+      <tr><th>Decision</th><th>Who makes it</th></tr>
+      <tr><td class="k">A worker's question (<code>ask_human</code>)</td><td>The lead, when the answer follows from your goal and instructions; otherwise it asks you and passes your answer on. With no lead running, the question waits for one.</td></tr>
+      <tr><td class="k">A permission prompt</td><td>You, through the lead: it asks you and relays your decision with <code>answer_worker</code>. It decides itself only when <code>leadAnswersPermissions</code> is <code>on</code>. A sandboxed worker never asks.</td></tr>
+      <tr><td class="k">Creating tasks, messaging workers</td><td>Only the lead. Its messages become the worker's next turn, prefixed <code>[lead]</code>.</td></tr>
+      <tr><td class="k">Stopping, resuming, retrying workers</td><td>The lead through its tools, or you on the board or CLI.</td></tr>
+      <tr><td class="k">Whether a worker's claims hold</td><td>The fleet's checks on the recorded session (stale tests, claims without evidence). The lead reads the same evidence through <code>read_worker</code>.</td></tr>
+      <tr><td class="k">Landing</td><td>The lead may prepare a candidate; only you approve it, and only one whose check passed (or that you reviewed by hand when no check is set).</td></tr>
+    </table>
+  </section>
+
+  <!-- ============================================================ 3. SEQUENCE -->
+  <section>
+    <h2>3 · One task, start to land</h2>
+    <p>Solid arrows are requests, dashed are returns or pushes. Wisdom's hooks record each worker event in parallel (not drawn).</p>
+    <svg viewBox="0 0 1290 920" role="img" aria-label="Sequence diagram">
       <defs>
         <marker id="s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
       </defs>
-      <!-- heads -->
       <g>
-        <rect class="ext" x="20" y="14" width="120" height="40" rx="8"/><text class="t" x="80" y="39" text-anchor="middle">Board / you</text>
-        <rect class="proc" x="210" y="14" width="120" height="40" rx="8"/><text class="t" x="270" y="39" text-anchor="middle">Daemon</text>
-        <rect class="seat" x="400" y="14" width="120" height="40" rx="8"/><text class="t" x="460" y="39" text-anchor="middle">Seat host</text>
-        <rect class="seat" x="590" y="14" width="120" height="40" rx="8"/><text class="t" x="650" y="39" text-anchor="middle">claude</text>
-        <rect class="seat" x="780" y="14" width="120" height="40" rx="8"/><text class="t" x="840" y="39" text-anchor="middle">hook.ts</text>
-        <rect class="seat" x="950" y="14" width="120" height="40" rx="8"/><text class="t" x="1010" y="39" text-anchor="middle">bridge.ts</text>
-        <rect class="store" x="1130" y="14" width="120" height="40" rx="8"/><text class="t" x="1190" y="39" text-anchor="middle">Wisdom</text>
+        <rect class="ext" x="20" y="14" width="120" height="40" rx="8"/><text class="t" x="80" y="39" text-anchor="middle">You</text>
+        <rect class="lead" x="200" y="14" width="120" height="40" rx="8"/><text class="t" x="260" y="39" text-anchor="middle">Lead</text>
+        <rect class="proc" x="380" y="14" width="120" height="40" rx="8"/><text class="t" x="440" y="39" text-anchor="middle">Daemon</text>
+        <rect class="seat" x="560" y="14" width="120" height="40" rx="8"/><text class="t" x="620" y="39" text-anchor="middle">Worker harness</text>
+        <rect class="seat" x="740" y="14" width="120" height="40" rx="8"/><text class="t" x="800" y="39" text-anchor="middle">hook · bridge</text>
+        <rect class="store" x="920" y="14" width="120" height="40" rx="8"/><text class="t" x="980" y="39" text-anchor="middle">Wisdom</text>
+        <rect class="store" x="1100" y="14" width="120" height="40" rx="8"/><text class="t" x="1160" y="39" text-anchor="middle">git</text>
       </g>
-      <line class="life" x1="80" y1="54" x2="80" y2="770"/>
-      <line class="life" x1="270" y1="54" x2="270" y2="770"/>
-      <line class="life" x1="460" y1="54" x2="460" y2="770"/>
-      <line class="life" x1="650" y1="54" x2="650" y2="770"/>
-      <line class="life" x1="840" y1="54" x2="840" y2="770"/>
-      <line class="life" x1="1010" y1="54" x2="1010" y2="770"/>
-      <line class="life" x1="1190" y1="54" x2="1190" y2="770"/>
+      <line class="life" x1="80" y1="54" x2="80" y2="880"/>
+      <line class="life" x1="260" y1="54" x2="260" y2="880"/>
+      <line class="life" x1="440" y1="54" x2="440" y2="880"/>
+      <line class="life" x1="620" y1="54" x2="620" y2="880"/>
+      <line class="life" x1="800" y1="54" x2="800" y2="880"/>
+      <line class="life" x1="980" y1="54" x2="980" y2="880"/>
+      <line class="life" x1="1160" y1="54" x2="1160" y2="880"/>
 
-      <!-- rows: y = 92 + 38*i -->
-      <path class="w" d="M80,92 L268,92" marker-end="url(#s)"/><text class="l" x="175" y="85" text-anchor="middle">POST …/message → saved: pending</text>
+      <!-- rows: y = 92 + 36*i -->
+      <path class="w" d="M80,92 L258,92" marker-end="url(#s)"/><text class="l" x="170" y="85" text-anchor="middle">your goal, typed in its terminal</text>
+      <path class="w" d="M260,128 L438,128" marker-end="url(#s)"/><text class="l" x="350" y="121" text-anchor="middle">create_task {prompt, criteria}</text>
+      <path class="w" d="M440,164 L1158,164" marker-end="url(#s)"/><text class="l" x="800" y="157" text-anchor="middle">worktree add fleet/&lt;task&gt;-1</text>
+      <path class="w" d="M440,200 L618,200" marker-end="url(#s)"/><text class="l" x="530" y="193" text-anchor="middle">turn: harness -p, prompt on stdin (container if sandboxed)</text>
+      <path class="w" d="M620,236 L798,236" marker-end="url(#s)"/><text class="l" x="710" y="229" text-anchor="middle">SessionStart · UserPromptSubmit</text>
+      <path class="w" d="M800,272 L442,272" marker-end="url(#s)"/><text class="l" x="620" y="265" text-anchor="middle">POST /internal/hooks → working</text>
+      <path class="w" d="M620,308 L798,308" marker-end="url(#s)"/><text class="l" x="710" y="301" text-anchor="middle">ask_human {question}</text>
+      <path class="w" d="M800,344 L442,344" marker-end="url(#s)"/><text class="l" x="620" y="337" text-anchor="middle">open question · long-poll /wait</text>
+      <path class="w dash" d="M440,380 L262,380" marker-end="url(#s)"/><text class="l" x="350" y="373" text-anchor="middle">[fleet] notice, typed when free</text>
+      <path class="w" d="M260,416 L438,416" marker-end="url(#s)"/><text class="l" x="350" y="409" text-anchor="middle">answer_worker {request, answer}</text>
+      <path class="w dash" d="M440,452 L798,452" marker-end="url(#s)"/><text class="l" x="620" y="445" text-anchor="middle">wait returns the answer</text>
+      <path class="w dash" d="M800,488 L622,488" marker-end="url(#s)"/><text class="l" x="710" y="481" text-anchor="middle">tool result</text>
+      <path class="w" d="M620,524 L798,524" marker-end="url(#s)"/><text class="l" x="710" y="517" text-anchor="middle">report {criteria, checks_run}</text>
+      <path class="w" d="M800,560 L442,560" marker-end="url(#s)"/><text class="l" x="620" y="553" text-anchor="middle">POST /internal/reports</text>
+      <path class="w" d="M440,596 L978,596" marker-end="url(#s)"/><text class="l" x="710" y="589" text-anchor="middle">glance &lt;session&gt;, open tN --capture … (paged)</text>
+      <path class="w dash" d="M980,632 L442,632" marker-end="url(#s)"/><text class="l" x="710" y="625" text-anchor="middle">evidence → staleCheck + claimsCheck</text>
+      <path class="w dash" d="M440,668 L262,668" marker-end="url(#s)"/><text class="l" x="350" y="661" text-anchor="middle">[fleet] t1 reported · checks</text>
+      <path class="w" d="M260,704 L438,704" marker-end="url(#s)"/><text class="l" x="350" y="697" text-anchor="middle">prepare_landing {tasks}</text>
+      <path class="w" d="M440,740 L1158,740" marker-end="url(#s)"/><text class="l" x="800" y="733" text-anchor="middle">candidate branch · merge --no-ff · run the check on that commit</text>
+      <path class="w dash" d="M440,776 L82,776" marker-end="url(#s)"/><text class="l" x="260" y="769" text-anchor="middle">candidate passed: board shows Approve</text>
+      <path class="w" d="M80,812 L438,812" marker-end="url(#s)"/><text class="l" x="260" y="805" text-anchor="middle">approve</text>
+      <path class="w" d="M440,848 L1158,848" marker-end="url(#s)"/><text class="l" x="800" y="841" text-anchor="middle">target ← ff-only to the checked commit (refused if the target moved)</text>
 
-      <path class="w" d="M270,122 L310,122 L310,140 L272,140" marker-end="url(#s)"/><text class="l" x="318" y="135">tick (500 ms): idle, no open asks, output quiet 1.2 s</text>
-
-      <path class="w" d="M270,172 L458,172" marker-end="url(#s)"/><text class="l" x="365" y="165" text-anchor="middle">in: lead-in + paste + Enter · sent</text>
-
-      <path class="w" d="M460,206 L648,206" marker-end="url(#s)"/><text class="l" x="555" y="199" text-anchor="middle">PTY write</text>
-
-      <path class="w" d="M650,240 L838,240" marker-end="url(#s)"/><text class="l" x="745" y="233" text-anchor="middle">UserPromptSubmit</text>
-
-      <path class="w" d="M840,274 L272,274" marker-end="url(#s)"/><text class="l" x="556" y="267" text-anchor="middle">POST /internal/hooks → text matches: accepted · attempt working</text>
-
-      <path class="w" d="M650,312 L838,312" marker-end="url(#s)"/><text class="l" x="745" y="305" text-anchor="middle">PermissionRequest</text>
-
-      <path class="w" d="M840,346 L272,346" marker-end="url(#s)"/><text class="l" x="556" y="339" text-anchor="middle">open approval (dedupe by tool_use_id) · long-poll /wait</text>
-
-      <path class="w dash" d="M270,380 L82,380" marker-end="url(#s)"/><text class="l" x="175" y="373" text-anchor="middle">SSE change → Needs you</text>
-
-      <path class="w" d="M80,414 L268,414" marker-end="url(#s)"/><text class="l" x="175" y="407" text-anchor="middle">answer {allow: true}</text>
-
-      <path class="w dash" d="M270,448 L838,448" marker-end="url(#s)"/><text class="l" x="556" y="441" text-anchor="middle">wait returns resolved (refused if the attempt is no longer live)</text>
-
-      <path class="w dash" d="M840,482 L652,482" marker-end="url(#s)"/><text class="l" x="745" y="475" text-anchor="middle">stdout: decision allow</text>
-
-      <path class="w" d="M650,520 L1008,520" marker-end="url(#s)"/><text class="l" x="830" y="513" text-anchor="middle">MCP tools/call report {criteria, checks_run}</text>
-
-      <path class="w" d="M1010,554 L272,554" marker-end="url(#s)"/><text class="l" x="640" y="547" text-anchor="middle">POST /internal/reports</text>
-
-      <path class="w" d="M270,592 L1188,592" marker-end="url(#s)"/><text class="l" x="730" y="585" text-anchor="middle">execFile: glance &lt;session&gt;, open tN --capture … (paged)</text>
-
-      <path class="w dash" d="M1190,626 L272,626" marker-end="url(#s)"/><text class="l" x="730" y="619" text-anchor="middle">ledger text → staleCheck + claimsCheck → stored per revision</text>
-
-      <path class="w" d="M650,664 L838,664" marker-end="url(#s)"/><text class="l" x="745" y="657" text-anchor="middle">Stop</text>
-
-      <path class="w" d="M840,698 L272,698" marker-end="url(#s)"/><text class="l" x="556" y="691" text-anchor="middle">attempt idle → next pending message is typed</text>
-
-      <text class="note" x="80" y="750">If UserPromptSubmit never confirms a typed message within 45 s it becomes uncertain and is never retyped (no duplicate paid turns).</text>
+      <text class="note" x="80" y="904">A permission request takes the question's path; the lead asks you first (unless leadAnswersPermissions=on). A sandboxed worker has none. The turn ends when the harness exits; its message is confirmed if the harness finished the turn.</text>
     </svg>
   </section>
 
-  <!-- ============================================================ 3. STATES -->
+  <!-- ============================================================ 4. SANDBOX -->
   <section>
-    <h2>3 · State the coordinator enforces</h2>
-    <p>Stored in <code>fleet.sqlite</code>. Only live attempts count toward <code>maxParallel</code>; an answer is accepted only while its attempt is live and the interaction is still open.</p>
-    <svg viewBox="0 0 1290 520" role="img" aria-label="State machines">
+    <h2>4 · A sandboxed worker</h2>
+    <p>With <code>fleet config sandbox docker</code> (or <code>podman</code>) each worker attempt runs in its own container. The container is the boundary, so the harness runs with its permission prompts off. <code>sandboxNetwork</code> chooses what it can reach; <code>sandboxCpus</code>, <code>sandboxMemory</code> and <code>sandboxPids</code> limit it. The lead is never sandboxed.</p>
+    <svg viewBox="0 0 1360 620" role="img" aria-label="Sandbox mounts">
+      <defs>
+        <marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
+      </defs>
+      <rect class="frame" x="16" y="20" width="640" height="584" rx="14"/>
+      <text class="cap" x="32" y="44">DEVELOPER MACHINE</text>
+      <rect class="boxframe" x="716" y="20" width="628" height="584" rx="14"/>
+      <text class="cap" x="732" y="44">CONTAINER fleet-&lt;attempt&gt; · user node · cpus · memory · pids</text>
+
+      <!-- host paths -->
+      <rect class="store" x="36" y="64" width="320" height="50" rx="8"/>
+      <text class="t" x="50" y="85">its worktree</text>
+      <text class="m" x="50" y="103">worktrees/&lt;task&gt;-&lt;n&gt;/</text>
+      <rect class="store" x="36" y="128" width="320" height="50" rx="8"/>
+      <text class="t" x="50" y="149">the repo's .git</text>
+      <text class="l" x="50" y="167">shared objects and refs</text>
+      <rect class="store" x="36" y="192" width="320" height="50" rx="8"/>
+      <text class="t" x="50" y="213">the seat's private home</text>
+      <text class="m" x="50" y="231">seats/&lt;attempt&gt;/home/</text>
+      <rect class="store" x="36" y="256" width="320" height="50" rx="8"/>
+      <text class="t" x="50" y="277">the fleet's code</text>
+      <text class="m" x="50" y="295">src/  hook.ts, bridge.ts</text>
+      <rect class="store" x="36" y="320" width="320" height="50" rx="8"/>
+      <text class="t" x="50" y="341">the seat's fleet config</text>
+      <text class="m" x="50" y="359">seats/&lt;attempt&gt;/agent/</text>
+
+      <!-- container mount points -->
+      <rect class="inner" x="736" y="64" width="290" height="50" rx="8"/>
+      <text class="m" x="750" y="85">/workspace</text>
+      <text class="l" x="750" y="103">the only code it edits</text>
+      <rect class="inner" x="736" y="128" width="290" height="50" rx="8"/>
+      <text class="m" x="750" y="149">/repo.git</text>
+      <text class="l" x="750" y="167">config · hooks · info: read-only</text>
+      <rect class="inner" x="736" y="192" width="290" height="50" rx="8"/>
+      <text class="m" x="750" y="213">/home/agent</text>
+      <text class="l" x="750" y="231">trusted, no first-run screens</text>
+      <rect class="inner" x="736" y="256" width="290" height="50" rx="8"/>
+      <text class="m" x="750" y="277">/fleet/src</text>
+      <text class="l" x="750" y="295">runs hook.ts and bridge.ts</text>
+      <rect class="inner" x="736" y="320" width="290" height="50" rx="8"/>
+      <text class="m" x="750" y="341">/fleet/seat</text>
+      <text class="l" x="750" y="359">settings and MCP config</text>
+
+      <!-- mounts -->
+      <path class="w" d="M356,89 L736,89" marker-start="url(#c)" marker-end="url(#c)"/><text class="l" x="546" y="82" text-anchor="middle">read-write</text>
+      <path class="w" d="M356,153 L736,153" marker-start="url(#c)" marker-end="url(#c)"/><text class="l" x="546" y="146" text-anchor="middle">objects, refs read-write · the rest read-only</text>
+      <path class="w" d="M356,217 L736,217" marker-start="url(#c)" marker-end="url(#c)"/><text class="l" x="546" y="210" text-anchor="middle">read-write · logins only if you share them</text>
+      <path class="w" d="M356,281 L736,281" marker-end="url(#c)"/><text class="l" x="546" y="274" text-anchor="middle">read-only</text>
+      <path class="w" d="M356,345 L736,345" marker-end="url(#c)"/><text class="l" x="546" y="338" text-anchor="middle">read-only</text>
+
+      <!-- harness in the container -->
+      <rect class="box" x="1056" y="64" width="270" height="200" rx="10"/>
+      <text class="t" x="1070" y="88">harness, prompts off</text>
+      <text class="m" x="1070" y="110">claude</text>
+      <text class="m" x="1082" y="128">--dangerously-skip-permissions</text>
+      <text class="m" x="1070" y="150">codex</text>
+      <text class="m" x="1082" y="168">--dangerously-bypass-…</text>
+      <text class="m" x="1070" y="190">pi  (has no prompts)</text>
+      <text class="l" x="1070" y="214">cwd /workspace</text>
+      <text class="m" x="1070" y="232">GIT_DIR=/repo.git/worktrees/…</text>
+      <text class="l" x="1070" y="250">your git author · autocrlf</text>
+
+      <rect class="inner" x="1056" y="290" width="270" height="56" rx="8"/>
+      <text class="t" x="1070" y="312">hook.ts · bridge.ts</text>
+      <text class="l" x="1070" y="330">to the daemon (through the proxy if allowlisted)</text>
+
+      <text class="note" x="736" y="420">Home seeding: onboarding done and /workspace trusted for each harness,</text>
+      <text class="note" x="736" y="438">so a task starts without a screen to click through.</text>
+      <text class="note" x="736" y="466">Logins: keys from ~/.wisdom-fleet/sandbox.env by default;</text>
+      <text class="note" x="736" y="484">with sandboxShareLogins=on your login files are copied in.</text>
+      <text class="note" x="736" y="512">Not reachable: your home, other repos, the repo's git config and hooks.</text>
+      <text class="note" x="736" y="540">Network open: anywhere. Allowlist: an internal network whose only way out</text>
+      <text class="note" x="736" y="558">is wisdom-fleet-proxy (model APIs, sandboxAllow, the daemon; denials logged).</text>
+
+      <!-- host side processes -->
+      <rect class="seat" x="36" y="410" width="290" height="62" rx="8"/>
+      <text class="t" x="50" y="432">seat-host.ts → pipes, one turn</text>
+      <text class="m" x="50" y="452">docker exec -i --env-file exec.env</text>
+
+      <rect class="proc" x="356" y="410" width="280" height="110" rx="8"/>
+      <text class="t" x="370" y="432">fleet daemon :7480</text>
+      <text class="l" x="370" y="452">relays the event to the repo's hooks</text>
+      <text class="l" x="370" y="470">container paths → host paths</text>
+      <text class="l" x="370" y="488">their matchers honoured</text>
+      <text class="l" x="370" y="506">then the fleet's own handling</text>
+
+      <rect class="store" x="36" y="496" width="290" height="62" rx="8"/>
+      <text class="t" x="50" y="518">Wisdom ledger</text>
+      <text class="l" x="50" y="538">records the session as if it ran here</text>
+
+      <path class="w" d="M326,441 L340,441 L340,392 L1040,392 L1040,164 L1056,164" marker-end="url(#c)"/>
+      <text class="l" x="690" y="386" text-anchor="middle">each turn runs inside, prompt on stdin</text>
+      <path class="w" d="M1191,346 L1191,580 L636,580 L636,520" marker-end="url(#c)"/>
+      <text class="l" x="900" y="596" text-anchor="middle">POST /internal/hooks with the seat's token</text>
+      <path class="w" d="M356,527 L326,527" marker-end="url(#c)"/>
+    </svg>
+    <table>
+      <tr><th>Step</th><th>What happens</th></tr>
+      <tr><td class="k">fleet sandbox build</td><td>Builds <code>wisdom-fleet-sandbox</code> (Node 24, git, ripgrep, Claude Code, Codex, Pi). A repo can add its own <code>.fleet/Dockerfile</code>, built on top of it.</td></tr>
+      <tr><td class="k">Launch</td><td>Before the first turn the daemon seeds the private home and creates the container: <code>sleep infinity</code>, labels, the mounts above, the network, and the limits. It runs <code>setupCommand</code> inside the container and writes <code>exec.env</code> (git settings, keys, the seat's fleet env). Each turn starts a seat host that runs <code>docker exec -i</code>.</td></tr>
+      <tr><td class="k">Network</td><td><code>open</code>: the default bridge, anywhere. <code>allowlist</code>: the internal network <code>wisdom-fleet-egress</code> with no route out, and <code>HTTPS_PROXY</code> set to the proxy container. The proxy tunnels port 443 to the model APIs and <code>sandboxAllow</code> hosts, forwards plain HTTP only to the daemon, and logs each refusal (<code>fleet sandbox status</code>). A network name: that network, as you set it up. <code>none</code> is refused.</td></tr>
+      <tr><td class="k">Resources</td><td><code>--cpus</code>, <code>--memory</code> (with <code>--memory-swap</code> equal, so no extra swap) and <code>--pids-limit</code>, checked when set. The container carries a hash of its settings and is replaced before the next turn when they change.</td></tr>
+      <tr><td class="k">Working</td><td>No prompts. Events reach the daemon, which runs the repo's own hooks on the host so Wisdom records the session; the fleet's checks then work as for any worker. Pi in a sandbox is not recorded yet.</td></tr>
+      <tr><td class="k">Stop · resume · remove</td><td>Stopping ends the running turn and stops the container; resume lets the next turn start it again in the same session; removing the task removes the container. The diff is in the worktree on your disk throughout.</td></tr>
+    </table>
+  </section>
+
+  <!-- ============================================================ 5. STATES -->
+  <section>
+    <h2>5 · State the coordinator enforces</h2>
+    <p>Stored in <code>fleet.sqlite</code>. Only live worker attempts count toward <code>maxParallel</code>; an answer is accepted only while its attempt is live and the interaction is still open.</p>
+    <svg viewBox="0 0 1290 720" role="img" aria-label="State machines">
       <defs>
         <marker id="z" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--line)"/></marker>
       </defs>
@@ -305,15 +552,15 @@
       <!-- ATTEMPT -->
       <text class="cap" x="20" y="20">ATTEMPT</text>
       <path class="w dash" d="M845,58 L845,40 L105,40 L105,98" marker-end="url(#z)"/>
-      <text class="l" x="475" y="34" text-anchor="middle">resume from exited or stopped: relaunch with --resume &lt;same session id&gt; in the same worktree</text>
+      <text class="l" x="475" y="34" text-anchor="middle">resume: the same session in the same worktree (and container); a worker waits idle for its next turn</text>
       <rect class="frame" x="20" y="54" width="620" height="136" rx="12"/>
-      <text class="l" x="36" y="208">live: counts toward maxParallel, can type and ask</text>
+      <text class="l" x="36" y="208">live: takes messages and asks; live workers, idle ones too, count toward maxParallel</text>
       <rect class="proc" x="40" y="100" width="130" height="40" rx="8"/><text class="t" x="105" y="125" text-anchor="middle">starting</text>
       <rect class="proc" x="270" y="100" width="130" height="40" rx="8"/><text class="t" x="335" y="125" text-anchor="middle">idle</text>
       <rect class="proc" x="500" y="100" width="130" height="40" rx="8"/><text class="t" x="565" y="125" text-anchor="middle">working</text>
-      <path class="w" d="M170,120 L268,120" marker-end="url(#z)"/><text class="l" x="219" y="112" text-anchor="middle">SessionStart</text>
-      <path class="w" d="M400,110 L498,110" marker-end="url(#z)"/><text class="l" x="449" y="92" text-anchor="middle">UserPromptSubmit</text>
-      <path class="w" d="M498,130 L402,130" marker-end="url(#z)"/><text class="l" x="449" y="154" text-anchor="middle">Stop</text>
+      <path class="w" d="M170,120 L268,120" marker-end="url(#z)"/><text class="l" x="219" y="112" text-anchor="middle">ready</text>
+      <path class="w" d="M400,110 L498,110" marker-end="url(#z)"/><text class="l" x="449" y="92" text-anchor="middle">prompt · turn starts</text>
+      <path class="w" d="M498,130 L402,130" marker-end="url(#z)"/><text class="l" x="449" y="154" text-anchor="middle">Stop · turn's process exits</text>
 
       <rect class="ext" x="760" y="58" width="170" height="34" rx="8"/><text class="t" x="845" y="80" text-anchor="middle">exited</text>
       <rect class="ext" x="760" y="108" width="170" height="34" rx="8"/><text class="t" x="845" y="130" text-anchor="middle">stopped</text>
@@ -321,34 +568,59 @@
       <path class="w" d="M640,75 L758,75" marker-end="url(#z)"/><text class="l" x="700" y="68" text-anchor="middle">process ended</text>
       <path class="w" d="M640,125 L758,125" marker-end="url(#z)"/><text class="l" x="700" y="118" text-anchor="middle">fleet stop</text>
       <path class="w" d="M640,175 L758,175" marker-end="url(#z)"/><text class="l" x="700" y="168" text-anchor="middle">retry</text>
-      <text class="note" x="950" y="80">seat gone; diff kept in the worktree</text>
+      <text class="note" x="950" y="80">seat gone; diff kept; the lead is told</text>
       <text class="note" x="950" y="130">killed on purpose; open asks cancelled</text>
       <text class="note" x="950" y="180">a new attempt took over the task</text>
+      <text class="note" x="950" y="200">sandbox: the container stops with the attempt</text>
 
       <!-- MESSAGE -->
       <text class="cap" x="20" y="262">MESSAGE</text>
       <path class="w" d="M335,284 L335,270 L845,270 L845,282" marker-end="url(#z)"/>
-      <text class="l" x="590" y="263" text-anchor="middle">45 s without confirmation, or the seat exits</text>
+      <text class="l" x="590" y="263" text-anchor="middle">lead: 45 s without confirmation · worker: its turn ended unfinished</text>
       <rect class="proc" x="40" y="284" width="130" height="36" rx="8"/><text class="t" x="105" y="307" text-anchor="middle">pending</text>
       <rect class="proc" x="270" y="284" width="130" height="36" rx="8"/><text class="t" x="335" y="307" text-anchor="middle">sent</text>
       <rect class="store" x="500" y="284" width="130" height="36" rx="8"/><text class="t" x="565" y="307" text-anchor="middle">accepted</text>
       <rect class="ext" x="760" y="284" width="170" height="36" rx="8"/><text class="t" x="845" y="307" text-anchor="middle">uncertain</text>
       <rect class="ext" x="270" y="346" width="130" height="34" rx="8"/><text class="t" x="335" y="368" text-anchor="middle">cancelled</text>
-      <path class="w" d="M170,302 L268,302" marker-end="url(#z)"/><text class="l" x="219" y="296" text-anchor="middle">typed</text>
+      <path class="w" d="M170,302 L268,302" marker-end="url(#z)"/><text class="l" x="219" y="296" text-anchor="middle">sent</text>
       <path class="w" d="M400,302 L498,302" marker-end="url(#z)"/><text class="l" x="449" y="296" text-anchor="middle">confirmed</text>
       <path class="w" d="M105,320 L105,363 L268,363" marker-end="url(#z)"/><text class="l" x="116" y="356">stopped</text>
-      <text class="note" x="950" y="307">shown to you; never retyped automatically</text>
-      <text class="note" x="500" y="340">confirmed = Claude's UserPromptSubmit carries the same text</text>
+      <text class="note" x="950" y="307">the lead is told; never resent automatically</text>
+      <text class="note" x="500" y="340">confirmed = the lead's prompt event carries the same text, or the worker's harness finished the turn</text>
+      <text class="note" x="500" y="358">to the lead: from you, or [fleet] notices · to a worker: from the lead ([lead]) or the fleet</text>
 
       <!-- INTERACTION -->
       <text class="cap" x="20" y="420">INTERACTION</text>
       <rect class="proc" x="40" y="434" width="130" height="36" rx="8"/><text class="t" x="105" y="457" text-anchor="middle">open</text>
       <rect class="store" x="500" y="434" width="130" height="36" rx="8"/><text class="t" x="565" y="457" text-anchor="middle">resolved</text>
       <rect class="ext" x="760" y="434" width="170" height="36" rx="8"/><text class="t" x="845" y="457" text-anchor="middle">cancelled</text>
-      <path class="w" d="M170,452 L498,452" marker-end="url(#z)"/><text class="l" x="334" y="445" text-anchor="middle">your answer · tool ran in the terminal · turn ended</text>
+      <path class="w" d="M170,452 L498,452" marker-end="url(#z)"/><text class="l" x="334" y="445" text-anchor="middle">answer: a worker's by the lead · the lead's by you</text>
       <path class="w" d="M105,470 L105,494 L845,494 L845,472" marker-end="url(#z)"/>
       <text class="l" x="475" y="512" text-anchor="middle">its attempt stopped, exited or was superseded: an old approval can never authorize a retry</text>
       <text class="note" x="950" y="457">deduped by (attempt, kind, tool_use_id)</text>
+
+      <!-- CANDIDATE -->
+      <text class="cap" x="20" y="552">CANDIDATE</text>
+      <rect class="proc" x="40" y="590" width="130" height="36" rx="8"/><text class="t" x="105" y="613" text-anchor="middle">building</text>
+      <rect class="proc" x="270" y="590" width="130" height="36" rx="8"/><text class="t" x="335" y="613" text-anchor="middle">checking</text>
+      <rect class="store" x="500" y="590" width="130" height="36" rx="8"/><text class="t" x="565" y="613" text-anchor="middle">passed</text>
+      <rect class="proc" x="500" y="540" width="130" height="34" rx="8"/><text class="t" x="565" y="562" text-anchor="middle">unchecked</text>
+      <rect class="store" x="760" y="590" width="170" height="36" rx="8"/><text class="t" x="845" y="613" text-anchor="middle">landed</text>
+      <rect class="ext" x="40" y="656" width="130" height="34" rx="8"/><text class="t" x="105" y="678" text-anchor="middle">conflict</text>
+      <rect class="ext" x="270" y="656" width="130" height="34" rx="8"/><text class="t" x="335" y="678" text-anchor="middle">failed</text>
+      <rect class="ext" x="760" y="656" width="170" height="34" rx="8"/><text class="t" x="845" y="678" text-anchor="middle">stale</text>
+      <path class="w" d="M170,608 L268,608" marker-end="url(#z)"/><text class="l" x="219" y="600" text-anchor="middle">merged</text>
+      <path class="w" d="M400,608 L498,608" marker-end="url(#z)"/><text class="l" x="449" y="600" text-anchor="middle">check passed</text>
+      <path class="w" d="M105,626 L105,654" marker-end="url(#z)"/>
+      <path class="w" d="M335,626 L335,654" marker-end="url(#z)"/><text class="l" x="345" y="645">check failed</text>
+      <path class="w" d="M105,590 L105,557 L498,557" marker-end="url(#z)"/><text class="l" x="300" y="550" text-anchor="middle">no check command set</text>
+      <path class="w" d="M630,608 L758,608" marker-end="url(#z)"/><text class="l" x="694" y="600" text-anchor="middle">you approve</text>
+      <path class="w" d="M630,557 L740,557 L740,608" />
+      <path class="w" d="M565,626 L565,673 L758,673" marker-end="url(#z)"/><text class="l" x="660" y="666" text-anchor="middle">target moved</text>
+      <text class="l" x="115" y="645">merge conflict</text>
+      <text class="note" x="950" y="613">target fast-forwarded to the checked commit</text>
+      <text class="note" x="950" y="562">approvable only after you review it by hand</text>
+      <text class="note" x="950" y="678">approval refused; build a new candidate</text>
     </svg>
   </section>
 </main>

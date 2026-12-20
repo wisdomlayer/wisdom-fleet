@@ -4,27 +4,37 @@ Run several coding agents (Claude Code, Codex and Pi) in parallel on one reposit
 machine, with one **lead** agent coordinating them and [Wisdom](https://github.com/wisdomlayer/wisdom)
 as the evidence layer. Part of Wisdom. Work in progress.
 
-Each worker is an ordinary interactive harness session (`claude`, `codex` or `pi`) in its own git
-worktree. The fleet adds the coordination around them: launching and restoring agents, a **Needs you**
-inbox for permission prompts and questions, messages that are saved before they are typed, and a
-guarded way to combine and land results. Because every session is recorded by Wisdom, the fleet can
-also check what a worker *says* against what it *did*.
+You talk to one agent, the **lead**, in an ordinary interactive session. It creates the tasks and
+runs the **workers**: headless harness runs (`claude -p`, `codex exec`, `pi -p`), each in its own git
+worktree and, if you choose, its own container. The fleet adds the coordination around them:
+launching and resuming agents, messages that are saved before they are sent, an inbox for the lead,
+and a guarded way to combine and land results. Because every session is recorded by Wisdom, the
+fleet can also check what a worker *says* against what it *did*.
 
-## The lead
+## The lead, and headless workers
 
-`fleet lead start` deploys one orchestrator agent, on any of the three harnesses, in the main
-checkout. Workers never talk to each other; only the lead and you talk to them. The lead's tools
-(an MCP server only it gets) let it:
+`fleet lead start` deploys the orchestrator, on any of the three harnesses, in the main checkout.
+You talk only to the lead (`fleet ask "..."`, or the lead's panel on the board). Workers never talk to
+each other or to you; only the lead talks to them. The lead's tools (an MCP server only it gets) let it:
 
 - see the fleet (`fleet_status`), create, start, stop, resume and retry tasks,
 - message a worker, read its recorded session through Wisdom (`read_worker`), its report, diff and
   verification, and its persona,
-- answer a worker's questions, and its permission requests only when `leadAnswersPermissions` is `on`,
+- answer a worker's questions; for a permission request it asks you and passes on your decision,
+  or decides itself when `leadAnswersPermissions` is `on`,
 - prepare a landing candidate. Only you approve a landing.
 
 The lead cannot edit files (its harness's edit tools are turned off). The fleet tells it when a
-worker asks something, needs a permission, reports, stops without reporting, or fails on a harness
-error.
+worker asks something, needs a permission, reports, ends a turn without reporting, or fails on a
+harness error.
+
+A worker has no terminal. Each message from the lead runs one **turn**: the fleet starts the harness
+in print mode, resuming the worker's session, with every waiting message as the prompt on stdin. The
+harness's JSON events are saved to the attempt's `stream.ndjson` and shown on the board's **Output**
+tab (`fleet output <task>`). When the process exits the turn is over: the message is confirmed if the
+harness finished its turn, and the lead hears if it failed or ended without a report. The fleet's
+hooks, `ask_human` and `report` work exactly as before. You still control every worker directly: stop,
+resume, retry, verify, land, remove; only the conversation goes through the lead.
 
 ## Persona: what shapes each agent's decisions
 
@@ -66,22 +76,45 @@ Inside the container the worker sees only:
 | `/fleet/src`, `/fleet/seat` | the fleet's hook and MCP bridge, and the seat's config | read-only |
 
 Your home folder, SSH keys, other repositories and logins stay outside. Claude Code runs with
-`--dangerously-skip-permissions`, Codex with approvals and its own sandbox off, Pi as usual. The
-worker still has the board, its terminal, `ask_human`, `report` and the lead: the fleet runs the
-same interactive harness through `docker exec -it`. The lead is never sandboxed (it cannot edit).
+`--dangerously-skip-permissions`, Codex with approvals and its own sandbox off, Pi as usual. Each turn
+is a `docker exec -i` into the attempt's container; `ask_human`, `report` and the hooks reach the
+daemon from inside. The `setupCommand` runs inside the container too, before the first turn. The lead
+is never sandboxed (it cannot edit).
+
+**Network.** `fleet config sandboxNetwork`:
+
+| Value | What the worker can reach |
+|---|---|
+| `open` (default) | the internet, and the daemon |
+| `allowlist` | only the model APIs (Anthropic, OpenAI, Google, OpenRouter and their sign-in hosts), the hosts in `sandboxAllow`, and the daemon |
+| a network name | that Docker or Podman network, as you set it up |
+
+In `allowlist` mode the containers sit on an internal network (`wisdom-fleet-egress`) with no route
+out. The only way out is an egress proxy container (`wisdom-fleet-proxy`, the fleet's own
+`src/egress-proxy.ts`). It tunnels HTTPS on port 443 to allowed hosts, forwards plain HTTP only to the
+daemon, and refuses the rest. Refusals are logged and shown by `fleet sandbox status`. Add hosts with
+`fleet config sandboxAllow "github.com,*.npmjs.org"` (`*.` means subdomains). `none` is refused: an
+agent cut off from its model cannot work.
+
+**Resources.** `sandboxCpus` (e.g. `2`), `sandboxMemory` (e.g. `4g`, with no swap beyond it) and
+`sandboxPids` (e.g. `512`) limit each worker's container. Invalid values are refused when you set
+them. A changed network or limit applies from the worker's next turn: its container is replaced
+between turns, and everything it keeps is in its mounts.
 
 - **Logins.** Put keys in `~/.wisdom-fleet/sandbox.env` (`CLAUDE_CODE_OAUTH_TOKEN` from
   `claude setup-token`, `OPENAI_API_KEY`, ...; an empty value takes the daemon's environment), or
   `fleet config sandboxShareLogins on` to copy your Claude Code, Codex and Pi logins into each
-  sandbox's private home. Either way the agent can read the login it runs with.
+  sandbox's private home (`fleet rm` deletes those copies). Either way the agent can read the login
+  it runs with.
 - **Recording.** The repo's own hooks (Wisdom's) name host paths and cannot run inside. The daemon
   runs them on the host for each event, with `/workspace` and `/home/agent` mapped to host paths, so
   Claude Code and Codex workers are recorded as before. Pi workers in a sandbox are not recorded yet.
 - **Your tools.** The image has Node and git. A project that needs more adds `.fleet/Dockerfile`
   starting `FROM wisdom-fleet-sandbox-base:latest`; `fleet sandbox build` builds both.
-- **Limits.** The network is open (the agent needs its model API), so a misled agent can still send
-  out what it can read: the worktree and the keys you pass in. A container shares the kernel of
-  Docker's VM, not your machine's.
+- **Limits.** With an open network a misled agent can send out what it can read: the worktree and
+  the keys you pass in. `allowlist` narrows that to the model APIs and your hosts, which a determined
+  agent could still use. The proxy filters by host name; it does not inspect traffic. A container
+  shares the kernel of Docker's VM, not your machine's.
 
 ## What it checks with Wisdom
 
@@ -110,10 +143,9 @@ wisdom connect                   # Wisdom records Claude Code, Codex and Pi sess
 claude                           # once, to trust the repo (fleet worktrees inherit the trust); same for codex
 node /path/to/wisdom-fleet/bin/fleet.mjs doctor
 node /path/to/wisdom-fleet/bin/fleet.mjs up          # prints the board's address
-node /path/to/wisdom-fleet/bin/fleet.mjs add "Add a password reset flow" \
-  -c "Reset link is emailed" -c "Link expires after 1 hour" -c "Tests cover expiry"
-node /path/to/wisdom-fleet/bin/fleet.mjs add "Add a CSV export" --harness codex
-node /path/to/wisdom-fleet/bin/fleet.mjs lead start --harness claude "Keep the workers moving; tell me what needs me"
+node /path/to/wisdom-fleet/bin/fleet.mjs lead start --harness claude
+node /path/to/wisdom-fleet/bin/fleet.mjs ask "Add a password reset flow (reset link emailed, expires after \
+  1 hour, tests cover expiry), and a CSV export on a Codex worker"
 ```
 
 Then open the board (`fleet ui`). `fleet help` lists every command.
@@ -121,16 +153,18 @@ Then open the board (`fleet ui`). `fleet help` lists every command.
 ## How it works
 
 ```
- fleet CLI -+                          +- seat host (detached) -- PTY -- claude | codex | pi (interactive, unmodified)
- web board -+- HTTP -- fleet daemon ---+        one per agent           |  hooks / Pi extension --> /internal/hooks
-            |  127.0.0.1    SQLite     |                                |  MCP bridge --> worker: ask_human, report
-            |                          |                                |                 lead:   fleet tools
-            |                          +- wisdom CLI (glance/open) <--- Wisdom ledger (.wisdom/, append-only)
+ fleet CLI -+                          +- seat host (detached) -- PTY ---- lead: claude | codex | pi (interactive)
+ web board -+- HTTP -- fleet daemon ---+- seat host (detached) -- pipes -- worker turn: claude -p | codex exec | pi -p
+  (you talk |  127.0.0.1    SQLite     |        one per agent            |  hooks / Pi extension --> /internal/hooks
+  to the    |                          |                                 |  MCP bridge --> worker: ask_human, report
+  lead)     |                          |                                 |                 lead:   fleet tools
+            |                          +- wisdom CLI (glance/open) <---- Wisdom ledger (.wisdom/, append-only)
 ```
 
-- **Seat hosts** stand in for tmux. Each owns a pseudo-terminal running `claude` and serves it on a
-  token-guarded local socket. They are detached from the daemon, so agents keep running when the
-  daemon restarts; the next daemon reattaches.
+- **Seat hosts** stand in for tmux. The lead's owns a pseudo-terminal; a worker's runs one headless
+  turn with pipes, writing its events to `stream.ndjson`. Both serve their output on a token-guarded
+  local socket and are detached from the daemon, so agents keep running when the daemon restarts;
+  the next daemon reattaches, or closes a turn that ended while it was away.
 - **Adapters** (`src/harness/`) hold everything that differs per harness, in the spirit of OpenRig's
   runtime adapters: how to start or resume it, how its events reach the fleet, how the fleet's tools
   reach it, and which files shape its decisions. Events from every harness arrive in one shape.
@@ -144,12 +178,13 @@ Then open the board (`fleet ui`). `fleet help` lists every command.
     server, loads Wisdom's Pi extension for worktree sessions, and reports provider errors.
 - **Attempts** are bound to a worktree, a branch (`fleet/<task>-<n>`) and a session ID. The same ID is
   the Wisdom session, so evidence links directly.
-- **Hooks** report state: ready, working, tool activity, turn finished or failed.
-  `PermissionRequest` waits for your answer in the inbox, or hands the prompt back to the terminal.
+- **Hooks** report state: ready, working, tool activity, turn finished or failed. A worker's
+  `PermissionRequest` (only outside a sandbox) waits for the lead's answer; the lead's own waits for yours.
 - **Seat tokens**: every seat gets its own token, so a seat can act only as itself, and only the
   current lead can use the lead's tools.
-- **Messages** are saved first, typed only when the agent is idle, and confirmed by Claude's own
-  `UserPromptSubmit` event (Pi's `input` event). An unconfirmed message is marked `uncertain` and never retyped
+- **Messages** are saved first and sent only when the agent is idle. The lead's are typed and confirmed
+  by its harness's own prompt event; a worker's become the next turn's prompt and are confirmed when
+  the harness finishes that turn. An unconfirmed message is marked `uncertain` and never resent
   automatically.
 - **Landing** commits each chosen attempt, merges them on a separate candidate branch, runs your check
   on that exact commit, and fast-forwards the target only to the tested commit, only if the target
@@ -162,7 +197,9 @@ State lives in `~/.wisdom-fleet/<repo>-<hash>/` (database, worktrees, seat logs)
 | File | What it does |
 |---|---|
 | `src/fleet.ts` | The coordinator: tasks, attempts, scheduler, hooks, inbox, messages, recovery |
-| `src/seat-host.ts`, `src/seats.ts` | The terminal host and the daemon's client for it |
+| `src/seat-host.ts`, `src/seats.ts` | The seat host (terminal or headless turn) and the daemon's client for it |
+| `src/stream.ts` | Reads the harnesses' JSON events: the Output tab, and how a turn ended |
+| `src/sandbox.ts`, `src/egress-proxy.ts` | Containers, mounts, network modes, limits, and the allowlist proxy |
 | `src/harness/` | One adapter per harness (Claude Code, Codex, Pi) and the Pi extension |
 | `src/lead.ts`, `src/tools.ts` | The lead's instructions and tools; workers' instructions |
 | `src/persona.ts` | Persona scanning, redaction, snapshots and diffs |
@@ -184,9 +221,13 @@ worktrees included, were recorded by Wisdom.
 
 - Pi's model work was not exercised live (its API key on the test machine had expired): its launch,
   events, typed messages and error reporting were.
-- The board's lead panel and Persona tab have not been checked in a browser yet.
+- Headless workers, the allowlist network and resource limits were tested live with Docker: a lead
+  created a Claude Code worker and a Codex worker on its own. Each ran sandboxed turns, reached its
+  model through the proxy, was refused `example.com`, and reported to the daemon through the proxy. Podman is untested.
+- A worker's permission requests outside a sandbox now go through the lead. Sandboxed workers have
+  none; outside one, Codex workers run with their own sandbox and no approvals.
 - Runs from a checkout (Node 24 runs the TypeScript directly). A global npm install needs a build step,
   because Node does not strip types inside `node_modules`.
 - The Wisdom adapter parses Wisdom's plain-text output; a format change in Wisdom needs a parser update.
 - Stopping the daemon keeps agents running, but a reboot ends them; resume their sessions from the board.
-- Typing into the terminal and the inbox both reach the same agent; the board does not lock one out.
+- An idle worker still holds one of the `maxParallel` slots until it is stopped.

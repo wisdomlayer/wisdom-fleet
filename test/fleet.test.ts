@@ -114,14 +114,27 @@ test("inbox: duplicate requests dedupe, answers apply once, and a superseded att
   assert.equal(r1.interaction, r2.interaction);
   assert.equal(fleet.board().tasks.find((t) => t.id === a.task.id)!.group, "needs_you");
 
+  // Workers are headless: the developer answers through the lead, never directly.
+  assert.throws(() => fleet.answer(r1.interaction!, { allow: true }), (e: any) => e.status === 403);
   const waiting = fleet.waitFor(r1.interaction!, 5000);
-  fleet.answer(r1.interaction!, { allow: true });
+  fleet.answer(r1.interaction!, { allow: true }, "lead");
   assert.equal((await waiting)!.state, "resolved");
-  assert.throws(() => fleet.answer(r1.interaction!, { allow: false }), /already resolved/);
+  assert.throws(() => fleet.answer(r1.interaction!, { allow: false }, "lead"), /already resolved/);
 
   const r3 = fleet.onHook(a.attempt.id, { hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "tu2" });
   fleet.db.updateAttempt(a.attempt.id, { state: "superseded" });
-  assert.throws(() => fleet.answer(r3.interaction!, { allow: true }), /no longer running/);
+  assert.throws(() => fleet.answer(r3.interaction!, { allow: true }, "lead"), /no longer running/);
+});
+
+test("the developer talks only to the lead: no messages, answers or keystrokes to a worker", async () => {
+  const repo = makeRepo(BASE);
+  const fleet = makeFleet(repo);
+  const a = await attemptWith(fleet, "policy", () => {});
+  const is403 = (e: any) => e.status === 403;
+  assert.throws(() => fleet.sendMessage(a.task.id, "do it differently"), is403);
+  assert.throws(() => fleet.typeRaw(a.attempt.id, "y\r"), is403);
+  fleet.sendMessage(a.task.id, "from the lead", "lead");
+  assert.equal(fleet.db.messagesFor(a.attempt.id).length, 1);
 });
 
 test("a hook confirms a typed message only when Claude actually submitted the same text", async () => {
@@ -135,8 +148,36 @@ test("a hook confirms a typed message only when Claude actually submitted the sa
   fleet.onHook(a.attempt.id, { hook_event_name: "UserPromptSubmit", prompt: "Please add tests\r\nfor the reset flow" });
   assert.equal(fleet.db.messagesFor(a.attempt.id)[0].state, "accepted");
   assert.equal(fleet.db.getAttempt(a.attempt.id)!.state, "working");
+  // Headless: Stop is the end of the agent's answer, but the turn ends when the process exits.
   fleet.onHook(a.attempt.id, { hook_event_name: "Stop" });
+  assert.equal(fleet.db.getAttempt(a.attempt.id)!.state, "working");
+});
+
+test("a headless turn's end: a finished turn confirms its message, a failed one leaves it unconfirmed", async () => {
+  const repo = makeRepo(BASE);
+  const fleet = makeFleet(repo);
+  const a = await attemptWith(fleet, "turns", () => {});
+  const dir = path.dirname(fleet.streamFile(a.attempt.id));
+  fs.mkdirSync(dir, { recursive: true });
+  const turn = (n: number, ...events: object[]) =>
+    fs.appendFileSync(fleet.streamFile(a.attempt.id), [{ type: "fleet.turn", n, at: new Date().toISOString(), from: "lead", prompt: "x" }, ...events].map((e) => JSON.stringify(e)).join("\n") + "\n");
+
+  const m1 = fleet.db.insertMessage(a.attempt.id, "first");
+  fleet.db.updateMessage(m1.id, "sent");
+  fleet.db.updateAttempt(a.attempt.id, { state: "working" });
+  turn(1, { type: "assistant", message: { content: [{ type: "text", text: "done" }] } }, { type: "result", subtype: "success", is_error: false, result: "done" });
+  (fleet as any).onTurnExit(a.attempt.id, 0);
+  assert.equal(fleet.db.messagesFor(a.attempt.id)[0].state, "accepted");
   assert.equal(fleet.db.getAttempt(a.attempt.id)!.state, "idle");
+  assert.equal(fleet.db.getAttempt(a.attempt.id)!.last_activity, "turn finished");
+
+  const m2 = fleet.db.insertMessage(a.attempt.id, "second");
+  fleet.db.updateMessage(m2.id, "sent");
+  fleet.db.updateAttempt(a.attempt.id, { state: "working" });
+  turn(2); // the process died before the harness wrote anything
+  (fleet as any).onTurnExit(a.attempt.id, 1);
+  assert.equal(fleet.db.messagesFor(a.attempt.id).find((m) => m.id === m2.id)!.state, "uncertain");
+  assert.match(fleet.db.getAttempt(a.attempt.id)!.last_activity ?? "", /turn failed: exit code 1/);
 });
 
 test("the scheduler never runs more than maxParallel and explains why a task waits", async () => {

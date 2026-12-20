@@ -39,12 +39,20 @@ export type SeatPlan = {
    * runs without permission prompts, and leaves the repo's own hooks to the host relay.
    */
   sandbox: SandboxTarget | null;
+  /**
+   * A worker runs headless: one process per turn (claude -p, codex exec, pi -p) that prints JSON
+   * events and exits. `prompt` is the turn's input, given on stdin. The lead stays interactive.
+   */
+  headless?: boolean;
+  prompt?: string | null;
 };
 
 export type SeatLaunch = {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /** For a headless turn: what goes on the process's stdin (the prompt). */
+  stdin?: string;
   /** True when `firstPrompt` went on the command line, so the fleet must not type it again. */
   promptInArgs: boolean;
   /** What the fleet itself contributes to this agent's decisions (its instructions, flags, composed config). */

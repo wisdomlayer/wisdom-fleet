@@ -86,7 +86,9 @@ export const pi: HarnessAdapter = {
     const boxed = !!plan.sandbox;
     const cmd = boxed ? { command: "pi", args: [] as string[] } : this.command(plan.setting);
     const extension = path.join(SRC_DIR, "harness", "pi-extension.ts");
-    const args = [...cmd.args, "--session-id", plan.sessionId, "-e", boxed ? `${IN.src}/harness/pi-extension.ts` : extension, "--append-system-prompt", plan.instructions];
+    const headless = !!plan.headless;
+    // A headless worker: `pi -p --mode json`, one turn per process, the prompt on stdin. --session-id continues the same session.
+    const args = [...cmd.args, ...(headless ? ["-p", "--mode", "json"] : []), "--session-id", plan.sessionId, "-e", boxed ? `${IN.src}/harness/pi-extension.ts` : extension, "--append-system-prompt", plan.instructions];
     if (plan.model) args.push("--model", plan.model);
     if (plan.role === "lead") args.push("--exclude-tools", "edit,write");
     const wisdomExt = wisdomPiExtension(plan.repo);
@@ -104,6 +106,7 @@ export const pi: HarnessAdapter = {
       command: cmd.command,
       args,
       env,
+      ...(headless ? { stdin: plan.prompt ?? "" } : {}),
       promptInArgs: false,
       launchSources: [
         { kind: "launch", scope: "fleet", label: "Fleet instructions (--append-system-prompt)", text: plan.instructions },

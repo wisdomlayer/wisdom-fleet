@@ -1,9 +1,11 @@
-// A seat host: the fleet's stand-in for tmux. One detached process per agent seat.
-// It owns a pseudo-terminal (ConPTY on Windows, via node-pty) running an unmodified,
-// interactive `claude`, keeps scrollback, and serves the terminal over a local TCP
-// socket guarded by a token. Because it is detached from the daemon, the agent keeps
-// running when the daemon restarts; the daemon reconnects with the port and token
-// written to the seat's info file.
+// A seat host: the fleet's stand-in for tmux. One detached process per agent process.
+// Two modes:
+//   pty   the lead: an unmodified, interactive harness in a pseudo-terminal (ConPTY on Windows,
+//         via node-pty), with scrollback, served over a local TCP socket guarded by a token.
+//   pipe  a worker's turn: a headless harness run (claude -p, codex exec, pi -p) with its prompt
+//         on stdin and its JSON events appended to the attempt's stream file.
+// Because it is detached from the daemon, the agent keeps running when the daemon restarts; the
+// daemon reconnects with the port and token written to the seat's info file.
 //
 // Wire protocol: newline-delimited JSON.
 //   client → host: {t:"hello",token}  {t:"in",d:string}  {t:"resize",cols,rows}  {t:"kill"}
@@ -11,6 +13,7 @@
 
 import fs from "node:fs";
 import net from "node:net";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 
@@ -23,6 +26,10 @@ export type SeatConfig = {
   rows: number;
   infoFile: string;
   logFile: string;
+  /** pty (default): interactive. pipe: headless, stdin from `stdin`, stderr to `errFile`. */
+  mode?: "pty" | "pipe";
+  stdin?: string;
+  errFile?: string;
 };
 
 export type SeatInfo = {
@@ -46,18 +53,66 @@ type Pty = {
   kill(): void;
 };
 
+/** A headless process behind the same interface as a terminal: stdout is its output, stdin gets `input` once. */
+function pipeProcess(cfg: SeatConfig): Pty {
+  const child = spawn(cfg.command, cfg.args, { cwd: cfg.cwd, env: { ...process.env, ...cfg.env }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const onData: ((d: string) => void)[] = [];
+  const onExit: ((e: { exitCode: number }) => void)[] = [];
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d: string) => onData.forEach((f) => f(d)));
+  child.stderr.on("data", (d: Buffer) => {
+    try {
+      if (cfg.errFile) fs.appendFileSync(cfg.errFile, d);
+    } catch {
+      /* best effort */
+    }
+  });
+  child.stdin.on("error", () => {});
+  child.stdin.end(cfg.stdin ?? "");
+  let done = false;
+  const finish = (code: number) => {
+    if (done) return;
+    done = true;
+    onExit.forEach((f) => f({ exitCode: code }));
+  };
+  child.on("exit", (code, signal) => finish(code ?? (signal ? 143 : 1)));
+  child.on("error", (e) => {
+    try {
+      if (cfg.errFile) fs.appendFileSync(cfg.errFile, `${e.message}\n`);
+    } catch {
+      /* ignore */
+    }
+    finish(127);
+  });
+  return {
+    pid: child.pid ?? 0,
+    onData: (cb) => onData.push(cb),
+    onExit: (cb) => onExit.push(cb),
+    write: () => {},
+    resize: () => {},
+    kill: () => {
+      // The harness starts its own tools as child processes: end the whole tree.
+      if (process.platform === "win32" && child.pid) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+      else child.kill("SIGTERM");
+    },
+  };
+}
+
 function main(cfgPath: string) {
   const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as SeatConfig;
-  const require = createRequire(import.meta.url);
-  const pty = require("node-pty") as { spawn(cmd: string, args: string[], o: Record<string, unknown>): Pty };
-
-  const term = pty.spawn(cfg.command, cfg.args, {
-    name: "xterm-256color",
-    cols: cfg.cols,
-    rows: cfg.rows,
-    cwd: cfg.cwd,
-    env: { ...process.env, ...cfg.env },
-  });
+  let term: Pty;
+  if (cfg.mode === "pipe") term = pipeProcess(cfg);
+  else {
+    const require = createRequire(import.meta.url);
+    const pty = require("node-pty") as { spawn(cmd: string, args: string[], o: Record<string, unknown>): Pty };
+    term = pty.spawn(cfg.command, cfg.args, {
+      name: "xterm-256color",
+      cols: cfg.cols,
+      rows: cfg.rows,
+      cwd: cfg.cwd,
+      env: { ...process.env, ...cfg.env },
+    });
+  }
 
   let scrollback = Buffer.alloc(0);
   let logSize = fs.existsSync(cfg.logFile) ? fs.statSync(cfg.logFile).size : 0;

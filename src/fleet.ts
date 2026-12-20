@@ -1,12 +1,16 @@
-// The fleet coordinator. It owns tasks, attempts, seats, messages and the "Needs you" inbox,
-// and reads Wisdom for evidence. The agents themselves are unmodified interactive sessions of
-// Claude Code, Codex or Pi; each harness's specifics live in its adapter (harness/*.ts).
+// The fleet coordinator. It owns tasks, attempts, seats, messages and the inbox, and reads
+// Wisdom for evidence. The agents themselves are unmodified Claude Code, Codex or Pi; each
+// harness's specifics live in its adapter (harness/*.ts).
 //
 // Two roles:
-//   worker  does one task in its own git worktree, and has two fleet tools: ask_human and report.
-//   lead    the orchestrator (lead.ts): one agent in the main checkout that creates, stops and
-//           messages workers and reads their recorded sessions. Workers never talk to each other;
-//           the fleet tells the lead what happens to them with "[fleet]" notices.
+//   lead    the orchestrator (lead.ts) and the developer's only contact: one interactive session
+//           in the main checkout that creates, stops and messages workers and reads their
+//           recorded sessions. The fleet tells it what happens to workers with "[fleet]" notices.
+//   worker  does one task in its own git worktree, headless: each message from the lead runs one
+//           turn (claude -p, codex exec, pi -p) that resumes the same session, prints JSON events
+//           to the attempt's stream file and exits. It has two fleet tools: ask_human (answered by
+//           the lead) and report. Workers never talk to each other, and the developer never talks
+//           to a worker: their messages, questions and permissions all go through the lead.
 // What shapes each agent's decisions (instructions, memory, skills, settings) is recorded at
 // launch, at its report and when it exits (persona.ts).
 
@@ -27,6 +31,8 @@ import { diffPersona, PersonaStore, type PersonaChange, type PersonaItem, type S
 import { leadInstructions, notice, workerInstructions } from "./lead.ts";
 import * as box from "./sandbox.ts";
 import { onPath } from "./harness/util.ts";
+import type { SeatLaunch } from "./harness/types.ts";
+import { lastTurn } from "./stream.ts";
 
 export type FleetOptions = {
   db: Db;
@@ -60,6 +66,11 @@ export const DEFAULTS: Record<string, string> = {
   sandbox: "", // docker or podman: workers run in a container, without permission prompts
   sandboxImage: box.DEFAULT_IMAGE,
   sandboxShareLogins: "off", // on: copy your harness logins into each sandbox's private home
+  sandboxNetwork: "open", // open, allowlist (model APIs + sandboxAllow only), or a network name
+  sandboxAllow: "", // more hosts for the allowlist, comma-separated (*.example.com for subdomains)
+  sandboxCpus: "", // e.g. 2
+  sandboxMemory: "", // e.g. 4g
+  sandboxPids: "", // e.g. 512
   checkCommand: "",
   setupCommand: "",
 };
@@ -87,7 +98,29 @@ type LiveSeat = {
   startupTimer?: NodeJS.Timeout;
   /** A resumed Codex session with nothing to send: no hook fires until a prompt, so a quiet terminal means ready. */
   readyOnQuiet?: boolean;
+  /** A headless turn's Stop hook arrived (it already told the lead how the turn ended). */
+  stopSeen?: boolean;
 };
+
+const STREAM_FILE = "stream.ndjson";
+const TURN_ERR_FILE = "turn.err.log";
+
+function tailOf(file: string, bytes: number): string {
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, bytes);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      return buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
 
 const LEAD_IN: Record<MessageSource, string> = {
   developer: "The developer's request is pasted below. Treat it as their own words.",
@@ -124,6 +157,16 @@ export class Fleet extends EventEmitter {
 
   private changed(reason: string) {
     this.emit("change", reason);
+  }
+
+  /** Workers run headless (one process per turn); the lead runs in an interactive terminal. */
+  isHeadless(a: Attempt): boolean {
+    return this.db.getTask(a.task_id)?.role === "worker";
+  }
+
+  /** A worker's stream file: turn markers and the harness's JSON events. */
+  streamFile(attemptId: string): string {
+    return path.join(this.paths.seats, attemptId, STREAM_FILE);
   }
 
   log(attemptId: string | null, type: string, data: unknown) {
@@ -241,24 +284,261 @@ export class Fleet extends EventEmitter {
     this.db.updateTask(task.id, { current_attempt: id, status: "active" });
     this.log(id, "attempt.created", { task: task.id, n, worktree, branch, sessionId, harness: task.harness, fresh: opts.fresh });
 
-    const setup = this.setting("setupCommand");
-    if (setup && opts.fresh && task.role === "worker") await this.runSetup(id, worktree, setup);
-
     const first = task.role === "lead" ? opts.firstMessage : this.initialPrompt(task, n > 1 && !!prev);
     if (first) this.db.insertMessage(id, first, task.role === "lead" ? "developer" : task.created_by === "lead" ? "lead" : "developer");
-    await this.launch(id, { resume: false });
+
+    if (task.role === "lead") {
+      await this.launch(id, { resume: false });
+    } else {
+      // A worker: set up its worktree (inside its container when sandboxed), then run its first turn.
+      try {
+        const setup = this.setting("setupCommand");
+        if (setup && opts.fresh) await this.runSetup(id, setup);
+        await this.runTurn(id);
+      } catch (e) {
+        this.db.updateAttempt(id, { state: "exited", ended_at: now(), last_activity: `could not start: ${String(e).slice(0, 200)}` });
+        for (const m of this.db.messagesFor(id)) if (m.state === "pending") this.db.updateMessage(m.id, "uncertain");
+        throw e;
+      }
+    }
     this.changed("attempt");
     return this.db.getAttempt(id)!;
   }
 
-  private async runSetup(attemptId: string, cwd: string, command: string) {
-    const { execFile } = await import("node:child_process");
-    const res = await new Promise<{ code: number; out: string }>((resolve) =>
-      execFile(command, { cwd, shell: true, timeout: 15 * 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, encoding: "utf8" }, (e, so, se) =>
-        resolve({ code: e ? Number((e as { code?: number }).code ?? 1) : 0, out: `${so}${se}`.slice(-8000) }),
-      ),
+  /** The setup command, in the worktree: inside the attempt's container when it is sandboxed, so what it installs is built for the container. */
+  private async runSetup(attemptId: string, command: string) {
+    const a = this.db.getAttempt(attemptId)!;
+    const rt = box.runtimeFrom(a.sandbox ?? "");
+    let res: { code: number; out: string };
+    if (rt) {
+      const { name, seatDir } = await this.prepareContainer(a);
+      const envFile = path.join(seatDir, "setup.env");
+      box.writeEnvFile(envFile, { ...box.gitEnv(a.worktree), ...box.sandboxSecrets(path.dirname(this.paths.root)), ...box.homeEnv(a.harness) });
+      res = await box.execShell(rt, { name, envFile, command, timeoutMs: 15 * 60_000 });
+    } else {
+      const { execFile } = await import("node:child_process");
+      res = await new Promise<{ code: number; out: string }>((resolve) =>
+        execFile(command, { cwd: a.worktree, shell: true, timeout: 15 * 60_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true, encoding: "utf8" }, (e, so, se) =>
+          resolve({ code: e ? Number((e as { code?: number }).code ?? 1) : 0, out: `${so}${se}` }),
+        ),
+      );
+    }
+    this.log(attemptId, "setup", { command, code: res.code, out: res.out.slice(-8000), sandbox: rt ?? undefined });
+  }
+
+  /** The daemon's address as a seat reaches it: through the runtime's host alias from a container. */
+  private daemonUrlFor(rt: box.Runtime | null): string {
+    return rt ? this.url.replace(/\/\/(127\.0\.0\.1|localhost)(?=[:/]|$)/, `//${box.hostAlias(rt)}`) : this.url;
+  }
+
+  /** Whether sandboxes reach the internet only through the egress proxy. */
+  private allowlisted(): boolean {
+    try {
+      return box.networkFrom(this.setting("sandboxNetwork"), this.setting("sandboxAllow")).kind === "allowlist";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The attempt's container, created or started, with the network and limits from the settings
+   * (and the allowlist's egress proxy when the network is an allowlist). Also seeds its private home.
+   */
+  private async prepareContainer(a: Attempt): Promise<{ rt: box.Runtime; name: string; seatDir: string; hostHome: string; image: string; notes: string[] }> {
+    const rt = box.runtimeFrom(a.sandbox ?? "")!;
+    const task = this.db.getTask(a.task_id)!;
+    const seatDir = path.join(this.paths.seats, a.id);
+    const hostHome = path.join(seatDir, "home");
+    const agentDir = path.join(seatDir, "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const notes = box.seedHome(a.harness, hostHome, this.setting("sandboxShareLogins") === "on");
+    const image = this.setting("sandboxImage");
+    if (!(await box.imageExists(rt, image))) throw new Error(`the sandbox image ${image} is not built yet: run fleet sandbox build`);
+    const network = box.networkFrom(this.setting("sandboxNetwork"), this.setting("sandboxAllow"));
+    const resources = box.resourcesFrom((k) => this.setting(k));
+    if (network.kind === "allowlist") {
+      const u = new URL(this.daemonUrlFor(rt));
+      await box.ensureEgress(rt, { image, hosts: network.hosts, daemon: `${u.hostname}:${u.port || 80}` });
+    }
+    const name = box.containerName(a.id);
+    await box.ensureContainer(rt, {
+      name,
+      image,
+      mounts: box.mountsFor({ worktree: a.worktree, repo: this.repo, hostHome, seatDir: agentDir }),
+      labels: { "wisdom-fleet.attempt": a.id, "wisdom-fleet.task": task.id },
+      network,
+      resources,
+      env: network.kind === "allowlist" ? box.proxyEnv() : {},
+    });
+    const limits = [resources.cpus && `${resources.cpus} CPUs`, resources.memory && `${resources.memory} memory`, resources.pids && `${resources.pids} processes`].filter(Boolean).join(", ");
+    notes.push(
+      `sandbox: ${rt} container ${name} (image ${image})`,
+      `network: ${network.kind === "allowlist" ? `allowlist (${network.hosts.length} hosts, through ${box.PROXY_NAME})` : network.kind === "named" ? network.name : "open"}${limits ? ` · limits: ${limits}` : ""}`,
     );
-    this.log(attemptId, "setup", { command, ...res });
+    return { rt, name, seatDir, hostHome, image, notes };
+  }
+
+  /** What every harness adapter needs to start a seat of this attempt. */
+  private seatPlan(attempt: Attempt, task: Task, o: { resume: boolean; firstPrompt: string | null; headless?: boolean; prompt?: string | null }) {
+    const seatDir = path.join(this.paths.seats, attempt.id);
+    const rt = box.runtimeFrom(attempt.sandbox ?? "");
+    const hostHome = path.join(seatDir, "home");
+    const knownSession = !attempt.session_id.startsWith("pending-");
+    // The task's own model, else the lead's, else the harness's default. `model` is Claude Code's (it predates the other harnesses).
+    const model = task.model || (task.role === "lead" ? this.setting("leadModel") : "") || this.setting(attempt.harness === "claude" ? "model" : `${attempt.harness}Model`);
+    return {
+      attemptId: attempt.id,
+      role: task.role,
+      cwd: attempt.worktree,
+      repo: this.repo,
+      // In a sandbox only the agent's own config is mounted (seatDir/agent), not the seat host's files.
+      seatDir: rt ? path.join(seatDir, "agent") : seatDir,
+      sessionId: knownSession ? attempt.session_id : null,
+      resume: o.resume && knownSession,
+      firstPrompt: o.firstPrompt,
+      instructions: this.instructionsFor(task, attempt),
+      fleetEnv: {
+        FLEET_URL: this.daemonUrlFor(rt),
+        FLEET_TOKEN: this.seatToken(attempt.id),
+        FLEET_ATTEMPT: attempt.id,
+        FLEET_ROLE: task.role,
+        FLEET_HARNESS: attempt.harness,
+        // The fleet's MCP bridge and hooks reach the daemon through the egress proxy too. Some
+        // harnesses (Codex) give MCP servers only the variables named here, not their own.
+        ...(rt && this.allowlisted() ? box.proxyEnv() : {}),
+      },
+      model,
+      setting: (k: string) => this.setting(k),
+      sandbox: rt ? { runtime: rt, hostHome, shareLogins: this.setting("sandboxShareLogins") === "on" } : null,
+      headless: o.headless,
+      prompt: o.prompt ?? null,
+    };
+  }
+
+  /** Same harness, same arguments, run inside the attempt's container. */
+  private async boxSeat(attempt: Attempt, seat: SeatLaunch, tty: boolean) {
+    const c = await this.prepareContainer(attempt);
+    const envFile = path.join(c.seatDir, "exec.env");
+    box.writeEnvFile(envFile, { ...box.gitEnv(attempt.worktree), ...box.sandboxSecrets(path.dirname(this.paths.root)), ...seat.env });
+    seat.args = box.execArgs({ name: c.name, envFile, command: seat.command, args: seat.args, tty });
+    seat.command = onPath(c.rt) ?? c.rt;
+    seat.env = {};
+    seat.notes.push(...c.notes);
+  }
+
+  // ------------------------------------------------------------ headless turns
+
+  /**
+   * Runs one turn of a headless worker: every pending message becomes its prompt, given on stdin
+   * to a fresh harness process that resumes the attempt's session. Events go to the stream file;
+   * the process exits when the turn ends (onTurnExit).
+   */
+  private async runTurn(attemptId: string) {
+    if (this.delivering.has(attemptId) || this.seats.has(attemptId)) return;
+    const attempt = this.db.getAttempt(attemptId)!;
+    const task = this.db.getTask(attempt.task_id)!;
+    const pending = this.db.messagesFor(attemptId).filter((m) => m.state === "pending");
+    if (!pending.length) return;
+    this.delivering.add(attemptId);
+    try {
+      const adapter = adapterFor(attempt.harness);
+      const seatDir = path.join(this.paths.seats, attempt.id);
+      fs.mkdirSync(seatDir, { recursive: true });
+      const stream = this.streamFile(attemptId);
+      const before = tailOf(stream, 64 * 1024 * 1024);
+      const prompt = pending.map((m) => (m.source === "lead" ? `[lead] ${m.text}` : m.source === "fleet" ? `[fleet] ${m.text}` : m.text)).join("\n\n");
+      // Claude Code takes --session-id once and --resume after: its first event names the session in the stream.
+      const resume = attempt.harness === "claude" ? before.includes(`"session_id":"${attempt.session_id}"`) : true;
+      const plan = this.seatPlan(attempt, task, { resume, firstPrompt: null, headless: true, prompt });
+      const seat = adapter.prepare(plan);
+      if (box.runtimeFrom(attempt.sandbox ?? "")) await this.boxSeat(attempt, seat, false);
+      if (!this.db.personasFor(attemptId).some((p) => p.phase === "launch")) this.snapshotPersona(attemptId, "launch", seat.launchSources);
+      const n = (before.match(/\{"type":"fleet\.turn"/g)?.length ?? 0) + 1;
+      const from = [...new Set(pending.map((m) => m.source))].join(", ");
+      fs.appendFileSync(stream, JSON.stringify({ type: "fleet.turn", n, at: now(), from, prompt }) + "\n");
+      fs.writeFileSync(path.join(seatDir, TURN_ERR_FILE), "");
+      for (const m of pending) this.db.updateMessage(m.id, "sent");
+      const info = await launchSeat(seatDir, {
+        mode: "pipe", stdin: seat.stdin ?? prompt, command: seat.command, args: seat.args, cwd: attempt.worktree, env: seat.env,
+        cols: 120, rows: 36, logName: STREAM_FILE, errFile: path.join(seatDir, TURN_ERR_FILE),
+      });
+      this.db.updateAttempt(attemptId, {
+        state: "working", seat_port: info.port, seat_token: info.token, seat_pid: info.pid, exit_code: null, ended_at: null, last_event_at: now(),
+        last_activity: `turn ${n}: ${prompt.split("\n")[0].slice(0, 120)}`,
+      });
+      this.log(attemptId, "turn.started", { n, from, messages: pending.map((m) => m.id), pid: info.pid, harness: attempt.harness, notes: seat.notes });
+      this.seats.set(attemptId, { conn: null, sessionStarted: true, lastOutput: Date.now(), reconnecting: false });
+      if (!(await this.connect(attemptId))) {
+        // The turn may already be over: let recover-style handling read how it ended.
+        const s = readSeatInfo(path.join(seatDir, "seat.json"));
+        if (s?.exited || !pidAlive(info.pid)) this.onTurnExit(attemptId, s?.exited?.code ?? -1);
+      }
+      this.changed("turn");
+    } catch (e) {
+      // Nothing reached the harness: the messages stay unconfirmed, never resent blindly.
+      for (const m of pending) if (this.db.messagesFor(attemptId).find((x) => x.id === m.id)?.state !== "accepted") this.db.updateMessage(m.id, "uncertain");
+      this.seats.delete(attemptId);
+      this.log(attemptId, "turn.start_failed", { error: String(e) });
+      if (this.db.getTask(attempt.task_id)?.current_attempt === attemptId && LIVE.includes(this.db.getAttempt(attemptId)!.state)) {
+        this.db.updateAttempt(attemptId, { state: "idle", last_activity: `could not start a turn: ${String(e).slice(0, 200)}` });
+        this.notifyLead(`${task.id} (${task.title}): its next turn could not start, so your message was not delivered: ${String(e).slice(0, 300)}`);
+      }
+      this.changed("turn");
+      throw e;
+    } finally {
+      this.delivering.delete(attemptId);
+    }
+  }
+
+  /** A headless turn's process ended: the worker is idle again, and the lead hears how the turn went if it went wrong. */
+  private onTurnExit(attemptId: string, code: number) {
+    const live = this.seats.get(attemptId);
+    this.seats.delete(attemptId);
+    const a = this.db.getAttempt(attemptId);
+    if (!a) return;
+    const task = this.db.getTask(a.task_id)!;
+    const text = tailOf(this.streamFile(attemptId), 4 * 1024 * 1024);
+    const turnText = text.slice(Math.max(0, text.lastIndexOf('{"type":"fleet.turn"')));
+    // Codex names its session in its first event; the SessionStart hook may not have reached us.
+    if (a.session_id.startsWith("pending-")) {
+      const m = /"type":"thread\.started","thread_id":"([^"]+)"/.exec(turnText);
+      if (m && !this.db.listAttempts().some((x) => x.session_id === m[1])) {
+        this.db.updateAttempt(attemptId, { session_id: m[1] });
+        this.log(attemptId, "session.named", { sessionId: m[1], via: "stream" });
+      }
+    }
+    const out = lastTurn(a.harness, turnText);
+    const errTail = tailOf(path.join(this.paths.seats, attemptId, TURN_ERR_FILE), 4000).trim();
+    // A turn the harness finished took its prompt, whether or not the prompt hook was heard.
+    const unconfirmed: string[] = [];
+    for (const m of this.db.messagesFor(attemptId)) {
+      if (m.state !== "sent") continue;
+      if (out.finished) this.db.updateMessage(m.id, "accepted");
+      else {
+        this.db.updateMessage(m.id, "uncertain");
+        unconfirmed.push(m.id);
+      }
+    }
+    const failed = out.error ?? (code !== 0 ? errTail.split(/\r?\n/).filter(Boolean).slice(-3).join(" ").slice(0, 300) || `exit code ${code}` : null);
+    const wasLive = LIVE.includes(a.state);
+    if (wasLive) {
+      this.db.updateAttempt(attemptId, {
+        state: "idle", exit_code: code, last_event_at: now(),
+        last_activity: failed ? `turn failed: ${failed}` : out.finished ? "turn finished" : `turn ended (exit ${code})`,
+      });
+    } else this.db.updateAttempt(attemptId, { exit_code: code });
+    this.cancelInteractions(attemptId, "the turn ended");
+    this.log(attemptId, "turn.ended", { code, finished: out.finished, error: failed ?? undefined });
+    if (wasLive && task.role === "worker") {
+      if (unconfirmed.length) this.notifyLead(`${task.id} (${task.title}): its turn ended before it took your message${failed ? ` (${failed})` : ""}. Send it again with message_worker when the cause is fixed.`);
+      else if (!live?.stopSeen) {
+        // No Stop hook was heard (hooks may not run): say what the stream shows.
+        const pendingMsg = this.db.messagesFor(attemptId).some((m) => m.state === "pending");
+        if (failed) this.notifyLead(`${task.id} (${task.title}) stopped on an error from its harness: ${failed}`);
+        else if (!this.db.getAttempt(attemptId)!.reported && !pendingMsg) this.notifyLead(`${task.id} (${task.title}) finished a turn without reporting.${out.lastText ? ` Its last words: ${out.lastText.slice(0, 300)}` : ""}`);
+      }
+    }
+    this.changed("attempt");
   }
 
   initialPrompt(task: Task, isRetry: boolean): string {
@@ -275,6 +555,7 @@ export class Fleet extends EventEmitter {
     return task.role === "lead" ? leadInstructions(this) : workerInstructions(task, attempt, this.leadIsLive());
   }
 
+  /** Starts an interactive seat: the lead's terminal. (Workers run headless turns: runTurn.) */
   private async launch(attemptId: string, opts: { resume: boolean }) {
     const attempt = this.db.getAttempt(attemptId)!;
     const task = this.db.getTask(attempt.task_id)!;
@@ -292,54 +573,9 @@ export class Fleet extends EventEmitter {
         firstMessageId = next.id;
       }
     }
-    // The task's own model, else the lead's, else the harness's default. `model` is Claude Code's (it predates the other harnesses).
-    const model = task.model || (task.role === "lead" ? this.setting("leadModel") : "") || this.setting(attempt.harness === "claude" ? "model" : `${attempt.harness}Model`);
     const rt = box.runtimeFrom(attempt.sandbox ?? "");
-    const hostHome = path.join(seatDir, "home");
-    const shareLogins = this.setting("sandboxShareLogins") === "on";
-    const seedNotes = rt ? box.seedHome(attempt.harness, hostHome, shareLogins) : [];
-    const daemonUrl = rt ? this.url.replace(/\/\/(127\.0\.0\.1|localhost)(?=[:/]|$)/, `//${box.hostAlias(rt)}`) : this.url;
-    const plan = {
-      attemptId,
-      role: task.role,
-      cwd: attempt.worktree,
-      repo: this.repo,
-      // In a sandbox only the agent's own config is mounted (seatDir/agent), not the seat host's files.
-      seatDir: rt ? path.join(seatDir, "agent") : seatDir,
-      sessionId: knownSession ? attempt.session_id : null,
-      resume,
-      firstPrompt,
-      instructions: this.instructionsFor(task, attempt),
-      fleetEnv: {
-        FLEET_URL: daemonUrl,
-        FLEET_TOKEN: this.seatToken(attempt.id),
-        FLEET_ATTEMPT: attempt.id,
-        FLEET_ROLE: task.role,
-        FLEET_HARNESS: attempt.harness,
-      },
-      model,
-      setting: (k: string) => this.setting(k),
-      sandbox: rt ? { runtime: rt, hostHome, shareLogins } : null,
-    };
-    const seat = adapter.prepare(plan);
-    if (rt) {
-      // Same harness, same arguments, inside the attempt's container.
-      const image = this.setting("sandboxImage");
-      if (!(await box.imageExists(rt, image))) throw new Error(`the sandbox image ${image} is not built yet: run fleet sandbox build`);
-      const name = box.containerName(attemptId);
-      await box.ensureContainer(rt, {
-        name,
-        image,
-        mounts: box.mountsFor({ worktree: attempt.worktree, repo: this.repo, hostHome, seatDir: plan.seatDir }),
-        labels: { "wisdom-fleet.attempt": attemptId, "wisdom-fleet.task": task.id },
-      });
-      const envFile = path.join(seatDir, "exec.env");
-      box.writeEnvFile(envFile, { ...box.gitEnv(attempt.worktree), ...box.sandboxSecrets(path.dirname(this.paths.root)), ...seat.env });
-      seat.args = box.execArgs({ name, envFile, command: seat.command, args: seat.args });
-      seat.command = onPath(rt) ?? rt;
-      seat.env = {};
-      seat.notes.push(`sandbox: ${rt} container ${name} (image ${image})`, ...seedNotes);
-    }
+    const seat = adapter.prepare(this.seatPlan(attempt, task, { resume, firstPrompt }));
+    if (rt) await this.boxSeat(attempt, seat, true);
     this.snapshotPersona(attemptId, "launch", seat.launchSources);
     if (firstMessageId) {
       this.db.updateMessage(firstMessageId, "sent");
@@ -432,6 +668,7 @@ export class Fleet extends EventEmitter {
 
   private onSeatExit(attemptId: string, code: number) {
     const a = this.db.getAttempt(attemptId);
+    if (a && this.isHeadless(a)) return this.onTurnExit(attemptId, code);
     const live = this.seats.get(attemptId);
     if (live?.startupTimer) clearTimeout(live.startupTimer);
     this.seats.delete(attemptId);
@@ -461,6 +698,11 @@ export class Fleet extends EventEmitter {
         this.log(a.id, "seat.reattached", { port: info.port });
         continue;
       }
+      if (this.isHeadless(a)) {
+        // A headless worker between turns, or one whose turn ended while the daemon was down.
+        if (a.state === "working" || a.state === "starting") this.onTurnExit(a.id, info?.exited?.code ?? -1);
+        continue;
+      }
       this.db.updateAttempt(a.id, { state: "exited", exit_code: info?.exited?.code ?? null, ended_at: now() });
       this.cancelInteractions(a.id, "the fleet restarted and the agent was gone");
       this.log(a.id, "seat.lost", {});
@@ -473,11 +715,17 @@ export class Fleet extends EventEmitter {
     setInterval(() => this.tick(), 500).unref();
   }
 
-  /** Delivers pending messages to seats that are ready. */
+  /** Delivers pending messages: a new turn for an idle headless worker, typed text for the lead. */
   private tick() {
+    for (const a of this.db.liveWorkerAttempts()) {
+      // Only an idle worker takes its next turn: "starting" is the first turn's setup, launched by startAttempt.
+      if (a.state !== "idle" || this.seats.has(a.id) || this.delivering.has(a.id)) continue;
+      if (this.db.openInteractions(a.id).length) continue;
+      if (this.db.messagesFor(a.id).some((m) => m.state === "pending")) this.runTurn(a.id).catch(() => {});
+    }
     for (const [attemptId, live] of this.seats) {
       const a = this.db.getAttempt(attemptId);
-      if (!a || !live.conn?.open) continue;
+      if (!a || !live.conn?.open || this.isHeadless(a)) continue;
       if (live.readyOnQuiet && !live.sessionStarted && Date.now() - live.lastOutput > 5000) {
         live.sessionStarted = true;
         live.readyOnQuiet = false;
@@ -537,6 +785,7 @@ export class Fleet extends EventEmitter {
     const toolUseId = typeof event.tool_use_id === "string" ? event.tool_use_id : null;
     let result: { interaction?: string } = {};
     const current = LIVE.includes(a.state);
+    const headless = this.isHeadless(a);
 
     switch (name) {
       case "SessionStart": {
@@ -588,7 +837,10 @@ export class Fleet extends EventEmitter {
         const i = this.db.openInteraction(attemptId, "approval", { tool_name: toolName, tool_input: toolInput, summary: summarizeTool(toolName, toolInput) }, reqId);
         result = { interaction: i.id };
         if (fresh && task.role === "worker") {
-          const who = this.setting("leadAnswersPermissions") === "on" ? "You may answer it with answer_worker." : "It is the developer's decision.";
+          const who =
+            this.setting("leadAnswersPermissions") === "on"
+              ? "You may decide it yourself with answer_worker (allow true or false)."
+              : "It is the developer's decision: ask them, then pass on exactly what they decide with answer_worker (allow true or false).";
           this.notifyLead(`${task.id} (${task.title}) needs permission (request ${i.id}): ${summarizeTool(toolName, toolInput)}. ${who}`);
         }
         break;
@@ -602,7 +854,10 @@ export class Fleet extends EventEmitter {
       }
       case "Stop": {
         const failed = typeof event.error === "string" && event.error ? event.error.slice(0, 300) : "";
-        if (current) this.db.updateAttempt(attemptId, { state: "idle", last_activity: failed ? `turn failed: ${failed}` : event.aborted ? "turn interrupted" : "turn finished" });
+        const activity = failed ? `turn failed: ${failed}` : event.aborted ? "turn interrupted" : "turn finished";
+        // A headless turn is over when its process exits (onTurnExit); until then it is still working.
+        if (current) this.db.updateAttempt(attemptId, headless ? { last_activity: activity } : { state: "idle", last_activity: activity });
+        if (headless && live) live.stopSeen = true;
         if (failed) this.log(attemptId, "turn.failed", { error: failed });
         for (const i of this.db.openInteractions(attemptId)) if (i.kind === "terminal" && i.request_id?.startsWith("notify-")) this.resolve(i.id, "resolved", { by: "turn finished" });
         const fresh = this.db.getAttempt(attemptId)!;
@@ -648,6 +903,7 @@ export class Fleet extends EventEmitter {
     if (i.state !== "open") throw new Error(`this request is already ${i.state}`);
     const a = this.db.getAttempt(i.attempt_id);
     if (!a || !LIVE.includes(a.state)) throw new Error("the attempt that asked is no longer running");
+    if (by === "developer" && this.isHeadless(a)) throw Object.assign(new Error("workers' questions and permission requests are answered by the lead: tell the lead (fleet ask …)"), { status: 403 });
     if (i.kind === "approval" && !("allow" in resolution) && !resolution.terminal) throw new Error("an approval needs allow: true|false, or terminal: true");
     if (i.kind === "question" && typeof resolution.answer !== "string") throw new Error("a question needs an answer");
     this.resolve(id, "resolved", { ...resolution, by });
@@ -840,6 +1096,7 @@ export class Fleet extends EventEmitter {
   sendMessage(taskOrAttempt: string, text: string, source: MessageSource = "developer") {
     const a = this.resolveAttempt(taskOrAttempt);
     if (!text.trim()) throw new Error("empty message");
+    if (source === "developer" && this.isHeadless(a)) throw Object.assign(new Error("workers take messages only from the lead: tell the lead (fleet ask …)"), { status: 403 });
     const m = this.db.insertMessage(a.id, text, source);
     this.log(a.id, "message.saved", { id: m.id, source });
     this.changed("message");
@@ -848,6 +1105,8 @@ export class Fleet extends EventEmitter {
   }
 
   typeRaw(attemptId: string, data: string) {
+    const a = this.db.getAttempt(attemptId);
+    if (a && this.isHeadless(a)) throw Object.assign(new Error("a worker runs headless and has no terminal to type into: tell the lead"), { status: 403 });
     const live = this.seats.get(attemptId);
     if (!live?.conn?.open) throw new Error("this agent's terminal is not connected");
     live.conn.write(data);
@@ -866,6 +1125,7 @@ export class Fleet extends EventEmitter {
     const live = this.seats.get(a.id);
     live?.conn?.kill();
     this.stopSandbox(a); // ends everything the agent started inside; its container and files are kept for a resume
+    if (this.isHeadless(a)) this.snapshotPersonaSafe(a.id, "exit");
     // Confirm: if the seat host is still there shortly after, end its process tree (ours only).
     setTimeout(() => {
       const cur = this.db.getAttempt(a.id);
@@ -882,6 +1142,14 @@ export class Fleet extends EventEmitter {
     if (LIVE.includes(a.state)) return a;
     if (a.state === "superseded") throw new Error("this attempt was replaced; resume the task's current attempt");
     if (!(await g.worktreeExists(a.worktree))) throw new Error(`the worktree ${a.worktree} is gone`);
+    if (this.isHeadless(a)) {
+      // Its next turn resumes the same session. With nothing waiting, it continues where it stopped.
+      if (!this.db.messagesFor(a.id).some((m) => m.state === "pending")) this.db.insertMessage(a.id, "Continue your task from where you stopped. Check the worktree's current state first.", "fleet");
+      this.db.updateAttempt(a.id, { state: "idle", ended_at: null, last_activity: "resumed" });
+      this.log(a.id, "attempt.resumed", {});
+      this.changed("attempt");
+      return this.db.getAttempt(a.id)!;
+    }
     this.seats.set(a.id, { conn: null, sessionStarted: false, lastOutput: Date.now(), reconnecting: false });
     await this.launch(a.id, { resume: true });
     this.changed("attempt");
@@ -986,7 +1254,7 @@ export class Fleet extends EventEmitter {
       ...t,
       group: this.groupOf(t, a, open),
       queuedReason: this.queuedReason(t),
-      attempt: a ? { ...a, seat_token: undefined, connected: !!this.seats.get(a.id)?.conn?.open } : null,
+      attempt: a ? { ...a, seat_token: undefined, connected: !!this.seats.get(a.id)?.conn?.open, headless: t.role === "worker" } : null,
       attempts: this.db.attemptsFor(t.id).length,
       open,
       messages: messages.filter((m) => m.state !== "accepted").slice(-5),

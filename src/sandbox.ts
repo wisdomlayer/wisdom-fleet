@@ -1,6 +1,6 @@
 // Container sandboxes (Docker or Podman) for workers.
 //
-// A worker in a sandbox runs the same interactive harness, inside a container that sees only:
+// A worker in a sandbox runs its harness headless, inside a container that sees only:
 //   /workspace     its worktree (read-write)
 //   /repo.git      the repo's .git (read-write, so it can commit), with config, hooks and info
 //                  read-only, so the agent cannot plant a hook or a config entry that git on the
@@ -11,18 +11,22 @@
 // Your home folder, SSH keys, other repos and logins stay outside. Inside, the harness runs
 // without permission prompts: the container is the boundary.
 //
-// The container is started once per attempt and kept running (`sleep infinity`); the seat host
-// runs `docker exec -it <container> claude ...` in its terminal, so the board, inbox, hooks and
-// lead work as they do outside. Hooks and the bridge reach the daemon through the runtime's
-// host alias. The repo's own hooks (Wisdom's recording) cannot run inside: they name host paths.
-// The daemon runs them on the host instead (`relayHostHooks`), with container paths translated.
+// The container is started once per attempt and kept running (`sleep infinity`); each turn runs
+// `docker exec -i <container> claude -p ...` (or codex exec, pi -p), and so does the setup
+// command. Hooks and the bridge reach the daemon through the runtime's host alias, or through the
+// egress proxy when the network is an allowlist. The repo's own hooks (Wisdom's recording) cannot
+// run inside: they name host paths. The daemon runs them on the host instead (`relayHostHooks`),
+// with container paths translated. Network and limits come from the settings sandboxNetwork,
+// sandboxAllow, sandboxCpus, sandboxMemory and sandboxPids.
 
 import fs from "node:fs";
 import path from "node:path";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { SRC_DIR } from "./paths.ts";
 import type { HarnessId } from "./db.ts";
 import { home, hooksFrom } from "./harness/util.ts";
+export { hostAllowed } from "./egress-proxy.ts";
 
 export type Runtime = "docker" | "podman";
 
@@ -141,20 +145,189 @@ async function containerState(rt: Runtime, name: string): Promise<"running" | "s
   return r.out.trim() === "true" ? "running" : "stopped";
 }
 
-/** Starts the attempt's container, creating it the first time. Idempotent. */
-export async function ensureContainer(rt: Runtime, o: { name: string; image: string; mounts: Mount[]; labels: Record<string, string> }): Promise<void> {
-  const state = await containerState(rt, o.name);
+// ------------------------------------------------------------------ network and resources
+
+/**
+ * What a sandbox can reach:
+ *   open       the runtime's default network: anything (the default)
+ *   allowlist  an internal network with no route out, plus one egress proxy that lets through
+ *              only the model APIs and the hosts you add (sandboxAllow); everything else is refused
+ *   named      a network you made yourself (fleet config sandboxNetwork <name>)
+ */
+export type NetworkMode = { kind: "open" } | { kind: "allowlist"; hosts: string[] } | { kind: "named"; name: string };
+export type Resources = { cpus?: string; memory?: string; pids?: string };
+
+export const EGRESS_NETWORK = "wisdom-fleet-egress";
+export const PROXY_NAME = "wisdom-fleet-proxy";
+export const PROXY_ALIAS = "fleet-proxy";
+export const PROXY_PORT = 3128;
+/** The harnesses' model APIs and sign-in services. Anything else must be added with sandboxAllow. */
+export const DEFAULT_ALLOW = [
+  "api.anthropic.com", "*.anthropic.com", "claude.ai", "*.claude.ai", "*.claude.com",
+  "api.openai.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com",
+  "generativelanguage.googleapis.com", "openrouter.ai",
+];
+
+export function networkFrom(setting: string, allow: string): NetworkMode {
+  const v = setting.trim();
+  if (!v || v === "open") return { kind: "open" };
+  if (v === "allowlist") return { kind: "allowlist", hosts: [...DEFAULT_ALLOW, ...allow.split(/[\s,]+/).map((h) => h.trim().toLowerCase()).filter(Boolean)] };
+  if (v === "none") throw new Error('sandboxNetwork "none" would cut the agent off from its model: use "allowlist" to let through only the model APIs');
+  if (!/^[a-zA-Z0-9][\w.-]*$/.test(v)) throw new Error(`sandboxNetwork must be open, allowlist or a network name, not "${v}"`);
+  return { kind: "named", name: v };
+}
+
+/** Limits for each sandbox: CPUs (e.g. 2 or 1.5), memory (e.g. 4g, 512m; no swap beyond it), processes (e.g. 512). Blank: no limit. */
+export function resourcesFrom(get: (k: string) => string): Resources {
+  const out: Resources = {};
+  const cpus = get("sandboxCpus").trim();
+  const memory = get("sandboxMemory").trim();
+  const pids = get("sandboxPids").trim();
+  if (cpus) {
+    if (!/^\d+(\.\d+)?$/.test(cpus) || Number(cpus) <= 0) throw new Error(`sandboxCpus must be a number of CPUs like 2 or 1.5, not "${cpus}"`);
+    out.cpus = cpus;
+  }
+  if (memory) {
+    if (!/^\d+(\.\d+)?[bkmg]?$/i.test(memory)) throw new Error(`sandboxMemory must be like 4g or 512m, not "${memory}"`);
+    out.memory = memory.toLowerCase();
+  }
+  if (pids) {
+    if (!/^\d+$/.test(pids) || Number(pids) < 16) throw new Error(`sandboxPids must be a whole number of at least 16, not "${pids}"`);
+    out.pids = pids;
+  }
+  return out;
+}
+
+export function resourceFlags(r: Resources): string[] {
+  return [
+    ...(r.cpus ? ["--cpus", r.cpus] : []),
+    ...(r.memory ? ["--memory", r.memory, "--memory-swap", r.memory] : []),
+    ...(r.pids ? ["--pids-limit", r.pids] : []),
+  ];
+}
+
+/** Environment for an allowlisted sandbox: every client goes through the egress proxy. */
+export function proxyEnv(): Record<string, string> {
+  const url = `http://${PROXY_ALIAS}:${PROXY_PORT}`;
+  return {
+    HTTPS_PROXY: url, HTTP_PROXY: url, https_proxy: url, http_proxy: url,
+    NO_PROXY: "localhost,127.0.0.1", no_proxy: "localhost,127.0.0.1",
+    NODE_USE_ENV_PROXY: "1", // Node's fetch (the fleet's hook and bridge, Pi) honours the proxy variables only with this
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  };
+}
+
+function hashOf(v: unknown): string {
+  return createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 16);
+}
+
+async function labelOf(rt: Runtime, name: string, label: string): Promise<string | null> {
+  const r = await run(rt, ["container", "inspect", "--format", `{{index .Config.Labels "${label}"}}`, name], { timeout: 20_000 });
+  return r.code === 0 ? r.out.trim() : null;
+}
+
+/**
+ * The allowlist's network and proxy, shared by every sandbox of this runtime. The proxy is
+ * recreated when the allowlist or the daemon's address changes. `daemon` is host:port as the
+ * sandboxes reach the fleet daemon: the only plain-HTTP target the proxy forwards.
+ */
+export async function ensureEgress(rt: Runtime, o: { image: string; hosts: string[]; daemon: string }): Promise<void> {
+  if ((await run(rt, ["network", "inspect", EGRESS_NETWORK], { timeout: 20_000 })).code !== 0) {
+    const r = await run(rt, ["network", "create", "--internal", "--label", "wisdom-fleet=egress", EGRESS_NETWORK]);
+    if (r.code !== 0) throw new Error(`${rt} could not create the network ${EGRESS_NETWORK}: ${r.err.trim().slice(0, 400)}`);
+  }
+  // The proxy runs the fleet's own source: a new version of it replaces the running proxy.
+  const code = fs.readFileSync(path.join(SRC_DIR, "egress-proxy.ts"), "utf8");
+  const want = hashOf({ hosts: o.hosts, daemon: o.daemon, image: o.image, code });
+  const state = await containerState(rt, PROXY_NAME);
+  if (state !== "missing" && (await labelOf(rt, PROXY_NAME, "wisdom-fleet.proxy")) !== want) await removeContainer(rt, PROXY_NAME);
+  const now = await containerState(rt, PROXY_NAME);
+  if (now === "running") return;
+  if (now === "stopped") {
+    const r = await run(rt, ["start", PROXY_NAME]);
+    if (r.code === 0) return;
+    await removeContainer(rt, PROXY_NAME);
+  }
+  const args = ["run", "-d", "--name", PROXY_NAME, "--init", "--label", `wisdom-fleet.proxy=${want}`, "--restart", "unless-stopped"];
+  if (rt === "docker") args.push("--add-host", "host.docker.internal:host-gateway");
+  args.push("--mount", `type=bind,source=${SRC_DIR},target=${IN.src},readonly`);
+  args.push("-e", `FLEET_ALLOW=${o.hosts.join(",")}`, "-e", `FLEET_ALLOW_HTTP=${o.daemon}`, "-e", `FLEET_PROXY_PORT=${PROXY_PORT}`);
+  args.push(o.image, "node", `${IN.src}/egress-proxy.ts`);
+  const r = await run(rt, args, { timeout: 120_000 });
+  if (r.code !== 0) throw new Error(`${rt} could not start the egress proxy: ${r.err.trim().slice(0, 600)}`);
+  const c = await run(rt, ["network", "connect", "--alias", PROXY_ALIAS, EGRESS_NETWORK, PROXY_NAME]);
+  if (c.code !== 0) throw new Error(`${rt} could not attach the egress proxy to ${EGRESS_NETWORK}: ${c.err.trim().slice(0, 400)}`);
+}
+
+/** Login files that seedHome copies into a private home when logins are shared. */
+const COPIED_LOGINS = [[".claude", ".credentials.json"], [".codex", "auth.json"], [".pi", "agent", "auth.json"]];
+
+/** Deletes the copied logins from a private home (when its task is removed); keeps everything else. */
+export function forgetLogins(hostHome: string): string[] {
+  const gone: string[] = [];
+  for (const parts of COPIED_LOGINS) {
+    const f = path.join(hostHome, ...parts);
+    if (fs.existsSync(f)) {
+      fs.rmSync(f, { force: true });
+      gone.push(f);
+    }
+  }
+  return gone;
+}
+
+/** The proxy's recent refusals: "DENY host:port" lines, newest last. */
+export async function recentDenials(rt: Runtime, n = 20): Promise<string[]> {
+  const r = await run(rt, ["logs", "--tail", "400", PROXY_NAME], { timeout: 20_000 });
+  if (r.code !== 0) return [];
+  return `${r.out}\n${r.err}`.split(/\r?\n/).filter((l) => l.startsWith("DENY ")).slice(-n);
+}
+
+export type ContainerSpec = {
+  name: string;
+  image: string;
+  mounts: Mount[];
+  labels: Record<string, string>;
+  network?: NetworkMode;
+  resources?: Resources;
+  /** Set on the container itself, so every exec (setup, each turn) has it. Not for secrets. */
+  env?: Record<string, string>;
+};
+
+/** The flags `run` gets for a spec (without name, labels and image). */
+export function runFlags(rt: Runtime, spec: ContainerSpec): string[] {
+  const args = ["--init", "-w", IN.workspace];
+  const net = spec.network ?? { kind: "open" };
+  if (net.kind === "allowlist") args.push("--network", EGRESS_NETWORK);
+  else if (net.kind === "named") args.push("--network", net.name);
+  if (rt === "docker" && net.kind !== "allowlist") args.push("--add-host", "host.docker.internal:host-gateway");
+  args.push(...resourceFlags(spec.resources ?? {}));
+  for (const [k, v] of Object.entries(spec.env ?? {})) args.push("-e", `${k}=${v}`);
+  for (const m of spec.mounts) args.push("--mount", `type=bind,source=${m.host},target=${m.target}${m.readonly ? ",readonly" : ""}`);
+  return args;
+}
+
+/**
+ * Starts the attempt's container, creating it the first time. Idempotent. A container whose
+ * image, mounts, network, limits or environment no longer match the settings is replaced
+ * (between turns: nothing runs in it, and everything it keeps is in its mounts).
+ */
+export async function ensureContainer(rt: Runtime, spec: ContainerSpec): Promise<void> {
+  const flags = runFlags(rt, spec);
+  const want = hashOf({ image: spec.image, flags });
+  let state = await containerState(rt, spec.name);
+  if (state !== "missing" && (await labelOf(rt, spec.name, "wisdom-fleet.config")) !== want) {
+    await removeContainer(rt, spec.name);
+    state = "missing";
+  }
   if (state === "running") return;
   if (state === "stopped") {
-    const r = await run(rt, ["start", o.name]);
-    if (r.code !== 0) throw new Error(`${rt} could not start ${o.name}: ${r.err.trim().slice(0, 400)}`);
+    const r = await run(rt, ["start", spec.name]);
+    if (r.code !== 0) throw new Error(`${rt} could not start ${spec.name}: ${r.err.trim().slice(0, 400)}`);
     return;
   }
-  const args = ["run", "-d", "--name", o.name, "--init", "-w", IN.workspace];
-  if (rt === "docker") args.push("--add-host", "host.docker.internal:host-gateway");
-  for (const [k, v] of Object.entries(o.labels)) args.push("--label", `${k}=${v}`);
-  for (const m of o.mounts) args.push("--mount", `type=bind,source=${m.host},target=${m.target}${m.readonly ? ",readonly" : ""}`);
-  args.push(o.image, "sleep", "infinity");
+  const args = ["run", "-d", "--name", spec.name, "--label", `wisdom-fleet.config=${want}`];
+  for (const [k, v] of Object.entries(spec.labels)) args.push("--label", `${k}=${v}`);
+  args.push(...flags, spec.image, "sleep", "infinity");
   const r = await run(rt, args, { timeout: 120_000 });
   if (r.code !== 0) throw new Error(`${rt} could not create the sandbox: ${r.err.trim().slice(0, 600)}`);
 }
@@ -226,8 +399,15 @@ export function writeEnvFile(file: string, env: Record<string, string>) {
   fs.writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
 }
 
-export function execArgs(o: { name: string; envFile: string; command: string; args: string[] }): string[] {
-  return ["exec", "-it", "-w", IN.workspace, "--env-file", o.envFile, o.name, o.command, ...o.args];
+/** `exec` in the attempt's container. tty: an interactive terminal; otherwise stdin only (a headless turn). */
+export function execArgs(o: { name: string; envFile: string; command: string; args: string[]; tty?: boolean }): string[] {
+  return ["exec", o.tty === false ? "-i" : "-it", "-w", IN.workspace, "--env-file", o.envFile, o.name, o.command, ...o.args];
+}
+
+/** Runs a shell command in the attempt's container (the setup command), as the agent would. */
+export async function execShell(rt: Runtime, o: { name: string; envFile: string; command: string; timeoutMs: number }): Promise<{ code: number; out: string }> {
+  const r = await run(rt, ["exec", "-w", IN.workspace, "--env-file", o.envFile, o.name, "sh", "-lc", o.command], { timeout: o.timeoutMs });
+  return { code: r.code, out: `${r.out}${r.err}` };
 }
 
 // ------------------------------------------------------------------ private homes

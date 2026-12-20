@@ -50,6 +50,16 @@ main { flex: 1; display: grid; grid-template-columns: 360px 1fr; min-height: 0; 
 .composer { display: flex; gap: 8px; padding: 8px 16px 12px; border-top: 1px solid var(--line); background: var(--panel); }
 .composer textarea { flex: 1; resize: vertical; min-height: 38px; }
 input, textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--ink); width: 100%; }
+.pane.out { background: #111; color: #ddd; }
+pre.stream { font: 12.5px/1.45 ui-monospace, Consolas, monospace; margin: 0; white-space: pre-wrap; word-break: break-word; }
+pre.stream .k-turn { color: #9ecbff; font-weight: 600; }
+pre.stream .k-tool { color: #c9a8ff; }
+pre.stream .k-info { color: #888; }
+pre.stream .k-result { color: #7ee2a8; }
+pre.stream .k-error { color: #ff8b8b; }
+.composer.note { display: block; font-size: 13px; }
+.composer.note a { color: var(--accent); }
+.ask.wait { background: var(--chip); border-color: var(--line); }
 pre.diff { font: 12.5px/1.4 ui-monospace, Consolas, monospace; margin: 0; white-space: pre; }
 pre.diff .a { color: var(--good); } pre.diff .r { color: var(--bad); } pre.diff .h { color: var(--accent); font-weight: 600; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }

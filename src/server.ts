@@ -14,6 +14,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { PKG_DIR } from "./paths.ts";
 import { SeatConnection } from "./seats.ts";
+import { formatStream } from "./stream.ts";
+import * as box from "./sandbox.ts";
 import type { Fleet } from "./fleet.ts";
 import { approveCandidate, buildCandidate, previewCleanup, previewLand, removeTask } from "./land.ts";
 import type { WorkerReport } from "./checks.ts";
@@ -67,17 +69,10 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
 
   // ---------------------------------------------------------- operator API
   route("GET", "/api/state", () => fleet.board());
-  route("POST", "/api/tasks", async (_q, _s, _m, b) =>
-    fleet.createTask({
-      prompt: String(b.prompt ?? ""),
-      title: b.title ? String(b.title) : undefined,
-      criteria: Array.isArray(b.criteria) ? b.criteria.map(String) : typeof b.criteria === "string" ? b.criteria.split("\n") : [],
-      base: b.base ? String(b.base) : undefined,
-      start: b.start !== false,
-      harness: b.harness ? String(b.harness) : undefined,
-      model: b.model ? String(b.model) : undefined,
-    }),
-  );
+  // Tasks come from the lead: the developer talks to the lead, and the lead creates workers.
+  route("POST", "/api/tasks", () => {
+    throw Object.assign(new Error("tasks are created by the lead: tell it what you want done (fleet ask …, or the lead on the board)"), { status: 403 });
+  });
   route("GET", "/api/harnesses", async () => {
     // Asking each harness for its version takes a moment (and must not block hooks): async, cached for a minute.
     if (!harnessCache || Date.now() - harnessCache.at > 60_000) {
@@ -158,6 +153,15 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
   });
   route("GET", "/api/settings", () => fleet.board().settings);
   route("POST", "/api/settings", (_q, _s, _m, b) => {
+    // Check the sandbox's network and limits before saving: a bad value would only fail at the next launch.
+    const current = fleet.board().settings as Record<string, string>;
+    const next = (k: string) => (k in b ? String(b[k]) : current[k] ?? "");
+    try {
+      if ("sandboxNetwork" in b) box.networkFrom(next("sandboxNetwork"), next("sandboxAllow"));
+      box.resourcesFrom((k) => (k in b ? String(b[k]) : "")); // only the limits being changed
+    } catch (e) {
+      throw Object.assign(e as Error, { status: 400 });
+    }
     for (const [k, v] of Object.entries(b)) {
       if (k === "internalToken") continue;
       fleet.db.setSetting(k, String(v));
@@ -238,6 +242,56 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
           fleet.off("change", onChange);
           clearInterval(ping);
           if (timer) clearTimeout(timer);
+        });
+        return;
+      }
+
+      // Server-sent events: a headless worker's output, as readable lines (history, then new lines).
+      const outp = p.match(/^\/api\/attempts\/([\w-]+)\/output$/);
+      if (req.method === "GET" && outp) {
+        const a = fleet.db.getAttempt(outp[1]);
+        if (!a) return send(res, 404, { error: "no such attempt" });
+        const file = fleet.streamFile(a.id);
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" });
+        res.write("retry: 2000\n\n");
+        let pos = 0;
+        let partial = "";
+        try {
+          const size = fs.statSync(file).size;
+          pos = Math.max(0, size - 2 * 1024 * 1024);
+        } catch {
+          /* no turn yet */
+        }
+        let skipFirst = pos > 0; // started mid-file: drop the cut line
+        const pump = () => {
+          let size = 0;
+          try {
+            size = fs.statSync(file).size;
+          } catch {
+            return;
+          }
+          if (size < pos) pos = 0; // rotated
+          if (size === pos) return;
+          const fd = fs.openSync(file, "r");
+          const buf = Buffer.alloc(size - pos);
+          fs.readSync(fd, buf, 0, buf.length, pos);
+          fs.closeSync(fd);
+          pos = size;
+          const text = partial + buf.toString("utf8");
+          const lines = text.split("\n");
+          partial = lines.pop() ?? "";
+          if (skipFirst) {
+            lines.shift();
+            skipFirst = false;
+          }
+          for (const l of formatStream(a.harness, lines.join("\n"))) res.write(`event: line\ndata: ${JSON.stringify(l)}\n\n`);
+        };
+        pump();
+        const timer = setInterval(pump, 500);
+        const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
+        req.on("close", () => {
+          clearInterval(timer);
+          clearInterval(ping);
         });
         return;
       }

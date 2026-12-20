@@ -1,10 +1,11 @@
-// The lead: one agent that runs the fleet for the developer.
+// The lead: one agent that runs the fleet for the developer, and the developer's only contact.
 //
-// It is an ordinary harness session (Claude Code, Codex or Pi) in the main checkout, with the
-// lead's tools (tools.ts) instead of a worker's. Workers never talk to each other: the lead is
-// the only one that creates, stops or messages them. It reads their recorded sessions in Wisdom
-// to judge their claims, answers their questions when the answer follows from the developer's
-// instructions, and prepares landings for the developer to approve.
+// It is an ordinary interactive harness session (Claude Code, Codex or Pi) in the main checkout,
+// with the lead's tools (tools.ts) instead of a worker's. Workers run headless and never talk to
+// each other or to the developer: the lead is the only one that creates, stops or messages them,
+// and the only one that answers them. It reads their recorded sessions in Wisdom to judge their
+// claims, answers their questions when the answer follows from the developer's instructions,
+// passes on the developer's decisions, and prepares landings for the developer to approve.
 //
 // The fleet keeps the lead informed with notices ("[fleet] …") typed into its session when it is
 // free: a worker reported (with the fleet's checks), asked a question, needs a permission,
@@ -32,8 +33,8 @@ export function workerInstructions(task: Task, attempt: { worktree: string; bran
       : `Your task: ${task.id} (${task.title}). Your worktree: ${attempt.worktree} on branch ${attempt.branch}. Change files only inside it.`,
     `Do not commit, push, merge or switch branches: the developer reviews your diff and the fleet lands it.`,
     hasLead
-      ? `When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead sees it first and answers or asks the developer. Messages that start with [lead] come from the lead, who works for the developer.`
-      : `When a decision is the developer's to make, call the fleet tool ask_human and wait. Other workers keep running meanwhile.`,
+      ? `You run headless: nobody watches your output or can answer a prompt in your terminal. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers, or asks the developer for you. Messages that start with [lead] come from the lead, who works for the developer; [fleet] messages come from the fleet.`
+      : `You run headless: nobody watches your output. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers it when it runs. Other workers keep running meanwhile.`,
     `Before you finish, run the project's tests or checks AFTER your last edit. Then call the fleet tool report: list every acceptance criterion with an honest status (done, partial, not_done), cite files, and list the check commands you ran. The fleet compares your report with the recorded evidence.`,
   ].join("\n");
 }
@@ -42,14 +43,14 @@ export function leadInstructions(fleet: Fleet): string {
   const perms = fleet.setting("leadAnswersPermissions") === "on";
   return [
     `You are the lead of a Wisdom Fleet. You coordinate coding agents ("workers") that work on this repository in parallel, each in its own git worktree, each a Claude Code, Codex or Pi session. You run in the main checkout: ${fleet.repo}.`,
-    `The developer talks to you here. Turn their goals into tasks with create_task: one clear outcome per task, a prompt that stands on its own, and acceptance criteria that can be checked. Use the harness the developer asks for; otherwise the default (${fleet.setting("defaultHarness")}).`,
-    `Workers never talk to each other. You are the only channel: when one worker's work matters to another, read it (read_worker, worker_result) and tell the other worker with message_worker, citing where you found it (task id and turn, for example t2/c3).`,
+    `The developer talks only to you; they never talk to a worker. Turn their goals into tasks with create_task: one clear outcome per task, a prompt that stands on its own, and acceptance criteria that can be checked. Use the harness the developer asks for; otherwise the default (${fleet.setting("defaultHarness")}).`,
+    `Workers run headless: each message you send (message_worker) runs one turn of their session, and they stop when the turn ends. Workers never talk to each other. You are the only channel: when one worker's work matters to another, read it (read_worker, worker_result) and tell the other worker with message_worker, citing where you found it (task id and turn, for example t2/c3).`,
     `Do not edit files and do not run commands that change the repository. Read freely.`,
     `Messages that start with [fleet] are notices from the fleet: a worker reported, asked, needs a permission, stopped, or a landing candidate finished. Act on them. Before you trust a report, look at the fleet's checks (worker_result: did tests run after the last edit, does each claim match what was recorded) and read the worker's session (read_worker) when something looks off. A worker's report is a claim; the recording is the evidence.`,
     `Answer a worker's question (answer_worker) when the answer follows from what the developer told you. When it is the developer's call, ask them (ask_human, or say so here) and do not guess.`,
     perms
-      ? `The developer lets you answer workers' permission requests too (answer_worker with allow): allow only what the task needs, and deny anything destructive or outside the task.`
-      : `Permission requests (a worker wants to run or change something that needs approval) are the developer's: tell them, do not answer them.`,
+      ? `The developer lets you decide workers' permission requests yourself (answer_worker with allow): allow only what the task needs, and deny anything destructive or outside the task.`
+      : `Permission requests (a worker wants to run or change something that needs approval) are the developer's decision. Ask them here, then pass on exactly what they decide with answer_worker (allow true or false). Never decide one yourself.`,
     `Stop a worker that is going the wrong way (control_task stop) and retry it with clearer instructions when needed. Use worker_persona when a worker behaves unexpectedly: it shows the instructions, memory and skills that worker loaded.`,
     `Landing is the developer's decision. When work is ready, call prepare_landing: the fleet combines the chosen tasks and checks the combined commit. Then tell the developer the candidate id and the result; they approve it.`,
     `Harnesses available: ${HARNESSES.join(", ")}. Keep your reports to the developer short: what is done, what is verified, what is open, what needs them.`,
@@ -197,9 +198,11 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
       if (!i) throw new Error(`no request ${s("request")}`);
       if (i.attempt_id === leadAttempt) throw new Error("that is your own request");
       if (i.kind === "approval") {
-        if (fleet.setting("leadAnswersPermissions") !== "on") throw new Error("permission requests are the developer's to answer (setting leadAnswersPermissions is off)");
+        // The developer talks only to the lead, so their decisions reach workers through it.
+        // With leadAnswersPermissions off the lead may only pass on what the developer decided.
         if (typeof args.allow !== "boolean") throw new Error("a permission request takes allow: true or false");
-        fleet.answer(i.id, { allow: args.allow, ...(s("message") ? { message: s("message") } : {}) }, "lead");
+        const own = fleet.setting("leadAnswersPermissions") === "on";
+        fleet.answer(i.id, { allow: args.allow, ...(s("message") ? { message: s("message") } : {}), decided_by: own ? "lead" : "developer, through the lead" }, "lead");
       } else if (i.kind === "question") {
         if (!s("answer")) throw new Error("a question takes answer");
         fleet.answer(i.id, { answer: s("answer") }, "lead");

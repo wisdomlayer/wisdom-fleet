@@ -8,7 +8,7 @@ let state = null;
 // A link can open a task and tab directly: #<task>/<tab>, e.g. #lead/persona.
 const [hashSel, hashTab] = decodeURIComponent(location.hash.slice(1)).split("/");
 let selected = hashSel || localStorage.getItem("fleet.sel") || null;
-let tab = hashTab || "terminal";
+let tab = hashTab || null;
 let term = null, fit = null, termSource = null, termAttempt = null;
 let detailCache = null;
 
@@ -42,7 +42,7 @@ async function act(fn, ok) {
 }
 
 const GROUPS = [
-  ["needs_you", "Needs you"],
+  ["needs_you", "Waiting for the lead"],
   ["running", "Running"],
   ["queued", "Queued"],
   ["held", "Held"],
@@ -105,7 +105,7 @@ function renderBoard() {
         t.created_by === "lead" ? `<span class="chip">by lead</span>` : "",
         a?.sandbox ? `<span class="chip good" title="Runs in a ${esc(a.sandbox)} container: no permission prompts, only its worktree is writable">sandbox</span>` : "",
         a ? `<span class="chip">${esc(a.state)}</span>` : "",
-        a && !a.connected && ["starting", "idle", "working"].includes(a.state) ? `<span class="chip warn">unknown: not connected</span>` : "",
+        a && !a.headless && !a.connected && ["starting", "idle", "working"].includes(a.state) ? `<span class="chip warn">unknown: not connected</span>` : "",
         t.report ? `<span class="chip">reported</span>` : "",
         checkChips(t.checks),
         t.messages.some((m) => m.state === "uncertain") ? `<span class="chip warn">message unconfirmed</span>` : "",
@@ -150,9 +150,18 @@ function currentTask() {
 }
 
 const isLead = (t) => t && (t.id === "lead" || t.role === "lead");
-const tabsFor = (t) => (isLead(t) ? ["terminal", "persona", "activity"] : ["terminal", "diff", "evidence", "persona", "activity"]);
+const tabsFor = (t) => (isLead(t) ? ["terminal", "persona", "activity"] : ["output", "diff", "evidence", "persona", "activity"]);
 
 function inboxHtml(t) {
+  // Workers are headless: their questions and permission requests go to the lead, which answers them
+  // (asking you first when it needs to). The board shows them, read-only.
+  if (!isLead(t)) {
+    if (!t.open.length) return "";
+    const leadUp = state.lead?.attempt && LIVE.includes(state.lead.attempt.state);
+    return `<div class="ask wait"><div class="q">Waiting for the lead</div>${t.open
+      .map((i) => `<div>${esc(i.kind === "approval" ? `Permission: ${i.payload.summary || i.payload.tool_name}` : i.kind === "question" ? `Question: ${i.payload.question}` : i.payload.message)}</div>`)
+      .join("")}<div class="muted">${leadUp ? "The lead answers this; it asks you when the decision is yours." : "The lead is not running: deploy it to answer."}</div><div class="row"><button data-lead-open>Open the lead</button></div></div>`;
+  }
   return t.open
     .map((i) => {
       if (i.kind === "approval") {
@@ -170,6 +179,7 @@ function inboxHtml(t) {
 }
 
 function bindInbox(root) {
+  root.querySelectorAll("button[data-lead-open]").forEach((b) => b.addEventListener("click", () => select("lead")));
   root.querySelectorAll(".ask").forEach((box) => {
     const id = box.dataset.i;
     box.querySelectorAll("button[data-ans]").forEach((b) =>
@@ -197,12 +207,12 @@ function renderDetail(full) {
   const t = currentTask();
   if (!t) {
     closeTerminal();
-    el.innerHTML = `<div class="empty">Select a task, or add one with <b>New task</b>.</div>`;
+    el.innerHTML = `<div class="empty">Select a task, or give the lead work with <b>Ask the lead</b>.</div>`;
     return;
   }
   const a = t.attempt;
   const live = a && LIVE.includes(a.state);
-  if (!tabsFor(t).includes(tab)) tab = "terminal";
+  if (!tabsFor(t).includes(tab)) tab = tabsFor(t)[0];
   const head = isLead(t) ? leadHead(t, a, live) : `
     <h2>${esc(t.title)}</h2>
     <div class="meta">${esc(t.id)} · ${a ? `attempt ${a.n} · ${esc(a.branch)} · session ${esc(a.session_id.slice(0, 8))} · ${esc(a.state)}` : esc(t.queuedReason || t.status)} · base ${esc(t.base_ref)}@${esc(t.base_commit.slice(0, 8))}</div>
@@ -217,11 +227,17 @@ function renderDetail(full) {
     el.innerHTML = `<div class="dhead"></div><div class="inbox"></div>
       <div class="tabs">${tabsFor(t).map((x) => `<button data-t="${x}" class="${x === tab ? "on" : ""}">${x[0].toUpperCase() + x.slice(1)}</button>`).join("")}</div>
       <div class="pane"></div>
-      <div class="composer"><textarea placeholder="${isLead(t) ? "Tell the lead what you want done (saved first, typed when it is ready)" : "Message the agent (saved first, typed when it is ready)"}" rows="2"></textarea><button class="primary" data-send>Send</button></div>`;
+      ${isLead(t)
+        ? `<div class="composer"><textarea placeholder="Tell the lead what you want done (saved first, typed when it is ready)" rows="2"></textarea><button class="primary" data-send>Send</button></div>`
+        : `<div class="composer note muted">This worker runs headless and takes messages only from the lead. <a href="#" data-lead-open>Tell the lead</a> what you want changed.</div>`}`;
     el.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.t)));
-    $("button[data-send]", el).addEventListener("click", sendMessage);
-    $(".composer textarea", el).addEventListener("keydown", (e) => {
+    $("button[data-send]", el)?.addEventListener("click", sendMessage);
+    $(".composer textarea", el)?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) sendMessage();
+    });
+    $("a[data-lead-open]", el)?.addEventListener("click", (e) => {
+      e.preventDefault();
+      select("lead");
     });
     renderPane();
   }
@@ -242,7 +258,7 @@ function renderDetail(full) {
     inbox.innerHTML = inboxHtml(t);
     bindInbox(inbox);
   }
-  if (tab === "terminal" && a && termAttempt !== a.id) renderPane();
+  if ((tab === "terminal" || tab === "output") && a && termAttempt !== a.id) renderPane();
   if (tab === "evidence" && !full) renderEvidence(false);
 }
 
@@ -262,9 +278,7 @@ async function sendMessage() {
   const ta = $(".composer textarea");
   if (!t || !ta.value.trim()) return;
   const text = ta.value;
-  const r = isLead(t)
-    ? await act(() => api("POST", "/api/lead/message", { text }), "Saved; it will be typed when the lead is ready")
-    : await act(() => api("POST", `/api/tasks/${t.id}/message`, { text }), "Saved; it will be typed when the agent is ready");
+  const r = await act(() => api("POST", "/api/lead/message", { text }), "Saved; it will be typed when the lead is ready");
   if (r) ta.value = "";
   refresh();
 }
@@ -324,8 +338,27 @@ function renderPane() {
   const t = currentTask();
   if (!pane || !t) return;
   closeTerminal();
-  pane.className = "pane" + (tab === "terminal" ? " term" : "");
+  pane.className = "pane" + (tab === "terminal" ? " term" : tab === "output" ? " out" : "");
   const a = t.attempt;
+  if (tab === "output") {
+    if (!a) return (pane.innerHTML = `<div class="muted" style="padding:12px">Not started yet.</div>`);
+    pane.innerHTML = `<pre class="stream"><span class="muted">No turns yet.</span></pre>`;
+    const pre = $("pre.stream", pane);
+    let first = true;
+    termAttempt = a.id;
+    termSource = new EventSource(`/api/attempts/${a.id}/output`);
+    termSource.addEventListener("line", (e) => {
+      const line = JSON.parse(e.data);
+      if (first) (pre.innerHTML = ""), (first = false);
+      const stick = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40;
+      const span = document.createElement("span");
+      span.className = `k-${line.kind}`;
+      span.textContent = line.kind === "turn" ? `\n${line.text}\n` : `${line.text}\n`;
+      pre.appendChild(span);
+      if (stick) pane.scrollTop = pane.scrollHeight;
+    });
+    return;
+  }
   if (tab === "terminal") {
     if (!a) return (pane.innerHTML = `<div class="muted" style="padding:12px">Not started yet.</div>`);
     pane.innerHTML = `<div id="term"></div>`;
@@ -475,29 +508,10 @@ async function renderActivity(pane, t) {
 
 // ---------------------------------------------------------------- dialogs
 
+// You talk to the lead; it creates the tasks and runs the workers.
 $("#btn-new").addEventListener("click", () => {
-  $("#form-new").harness.value = state.settings.defaultHarness || "claude";
-  $("#dlg-new").showModal();
-});
-$("#dlg-new").addEventListener("close", async () => {
-  if ($("#dlg-new").returnValue !== "ok") return;
-  const f = new FormData($("#form-new"));
-  const t = await act(() =>
-    api("POST", "/api/tasks", {
-      prompt: f.get("prompt"),
-      criteria: String(f.get("criteria") || "").split("\n").map((s) => s.trim()).filter(Boolean),
-      title: f.get("title") || undefined,
-      base: f.get("base") || undefined,
-      harness: f.get("harness") || undefined,
-      model: f.get("model") || undefined,
-      start: !f.get("hold"),
-    }),
-  );
-  if (t) {
-    $("#form-new").reset();
-    await refresh();
-    select(t.id);
-  }
+  select("lead");
+  setTimeout(() => ($("#detail .composer textarea") || $('[data-lead="goal"]'))?.focus(), 50);
 });
 
 function openLand(preselect) {
@@ -525,12 +539,17 @@ const SETTINGS = [
   ["sandbox", "Sandbox for new workers: docker or podman (blank: run on this machine)"],
   ["sandboxImage", "Sandbox image (build it with fleet sandbox build)"],
   ["sandboxShareLogins", "Copy your harness logins into sandboxes (off or on)"],
+  ["sandboxNetwork", "Sandbox network: open (full internet), allowlist (model APIs and the hosts below only) or a network name"],
+  ["sandboxAllow", "Extra hosts for allowlist mode, comma separated (e.g. github.com, *.npmjs.org)"],
+  ["sandboxCpus", "CPUs per sandboxed worker (blank: no limit; e.g. 2)"],
+  ["sandboxMemory", "Memory per sandboxed worker (blank: no limit; e.g. 4g)"],
+  ["sandboxPids", "Processes per sandboxed worker (blank: no limit; e.g. 512)"],
   ["defaultHarness", "Default harness for new tasks (claude, codex or pi)"],
   ["checkCommand", "Check command (run on the combined commit before landing)"],
   ["setupCommand", "Setup command (run in each new worktree, e.g. npm ci)"],
   ["leadHarness", "Lead's harness (blank: the default harness)"],
   ["leadModel", "Lead's model (blank: the harness's model setting)"],
-  ["leadAnswersPermissions", "Lead may answer workers' permission requests (off or on)"],
+  ["leadAnswersPermissions", "Lead decides workers' permission requests itself (off: it asks you first)"],
   ["model", "Claude Code model (blank: its default)"],
   ["permissionMode", "Claude Code permission mode (blank: your default)"],
   ["claudeBin", "Claude Code executable"],

@@ -7,9 +7,8 @@
 export const ASK_HUMAN = {
   name: "ask_human",
   description:
-    "Ask the developer a question and wait for the answer. Use it when you are blocked on a decision " +
-    "that is theirs to make. If the fleet has a lead, it sees the question first and may answer it. " +
-    "Other agents keep running while you wait.",
+    "Ask a question and wait for the answer. Use it when you are blocked on a decision. The fleet's lead " +
+    "answers it, or asks the developer for you. Other agents keep running while you wait.",
   inputSchema: {
     type: "object",
     properties: {
@@ -87,7 +86,7 @@ export const LEAD_TOOLS = [
   },
   {
     name: "message_worker",
-    description: "Send a message to a worker. It is saved, then typed into the worker's session when it is ready. Say where facts come from (task id and turn).",
+    description: "Send a message to a worker. It is saved, then runs the worker's next turn (resuming its session) as soon as the worker is idle. Say where facts come from (task id and turn).",
     inputSchema: { type: "object", properties: { task, text: { type: "string" } }, required: ["task", "text"] },
   },
   {
@@ -113,7 +112,7 @@ export const LEAD_TOOLS = [
     name: "answer_worker",
     description:
       "Answer a worker's open request by its id (from a notice or fleet_status). A question takes answer. A permission request " +
-      "takes allow (true or false), only when the developer has let the lead answer permissions.",
+      "takes allow (true or false): the developer's own decision, which you asked them for, unless they let you decide permissions (leadAnswersPermissions on).",
     inputSchema: {
       type: "object",
       properties: { request: { type: "string" }, answer: { type: "string" }, allow: { type: "boolean" }, message: { type: "string", description: "Why, for a denial." } },
@@ -138,7 +137,7 @@ export const LEAD_TOOLS = [
       "what the fleet added at launch, and what changed since (for example memory it wrote).",
     inputSchema: { type: "object", properties: { task }, required: ["task"] },
   },
-  ASK_HUMAN,
+  { ...ASK_HUMAN, description: "Ask the developer a question and wait for their answer (they answer on the board). You can also just ask in your reply." },
 ];
 
 export const WORKER_TOOLS = [ASK_HUMAN, REPORT];

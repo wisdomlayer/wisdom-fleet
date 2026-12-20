@@ -117,6 +117,12 @@ test("a seat acts only as itself, and only the lead may use lead tools", async (
     assert.match((await r.json()).text, /t-w1/);
     const own = await post("/internal/lead", "a-lead", fleet.seatToken("a-lead"), { tool: "control_task", args: { task: LEAD_TASK, action: "stop" } });
     assert.match(JSON.stringify(await own.json()), /lead|own/i, "the lead cannot control its own task");
+
+    // The developer's side of the API: work goes through the lead, never straight to a worker.
+    const dev = (p: string, body: unknown) => fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${p}`, { method: "POST", headers: { "content-type": "application/json", "x-fleet-client": "1" }, body: JSON.stringify(body) });
+    assert.equal((await dev("/api/tasks", { prompt: "do it" })).status, 403, "tasks are created by the lead");
+    assert.equal((await dev("/api/tasks/t-w1/message", { text: "hi" })).status, 403, "no messages to a worker");
+    assert.equal((await dev("/api/attempts/a-w1/input", { data: "y" })).status, 403, "no keystrokes to a worker");
   } finally {
     server.close();
   }

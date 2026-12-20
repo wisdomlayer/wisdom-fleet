@@ -25,22 +25,20 @@ Start
   fleet doctor                    Check git, each harness, Wisdom, node-pty and folder trust
   fleet daemon run|stop|status    Run in the foreground, stop, or show the daemon
 
-Lead (one orchestrator agent; workers never talk to each other, only to the lead)
+Lead (you talk only to the lead; it creates tasks, messages workers and answers them.
+      Workers run headless, one turn per message, and never talk to each other.)
   fleet lead                      The lead's state and open questions
   fleet lead start [--harness H] [--model M] [--fresh] ["<goal>"]
                                   Deploy the lead in the main checkout (it cannot edit files)
-  fleet lead say "<text>"         Send the lead a message
+  fleet ask "<text>"              Send the lead a message (same as fleet lead say)
   fleet lead stop                 Stop the lead (its session is kept; start resumes it)
+  fleet answer <id> allow|deny|terminal|"<text>"
+                                  Answer the lead's own permission request or question
 
-Work
-  fleet add "<prompt>" [-c "<criterion>"]... [--harness claude|codex|pi] [--model M]
-            [--title T] [--base REF] [--hold]
-                                  Add a task; it starts when a slot is free (--hold: don't start)
+Work (read and control; to give a worker work, ask the lead)
   fleet ls                        The board: Needs you, Running, Queued, Ready for review, Stopped
   fleet show <task>               One task: attempts, messages, report, checks, recent events
-  fleet say <task> "<text>"       Send a follow-up; it is saved first and typed when the agent is ready
-  fleet answer <id> allow|deny|terminal|"<text>"
-                                  Answer a permission request or a question from the inbox
+  fleet output <task> [--follow]  A worker's headless output, turn by turn
   fleet stop|resume <task>        Stop the agent (keeps the worktree), or resume its session
   fleet retry <task> [--fresh]    New attempt; keeps the worktree unless --fresh
   fleet start <task>              Start a held task
@@ -58,7 +56,11 @@ Review and land
 Sandbox (workers in Docker or Podman containers: no permission prompts, only their worktree writable)
   fleet config sandbox docker|podman|""   Turn sandboxing on for new workers ("" turns it off)
   fleet sandbox build [--runtime R]       Build the image (the repo's .fleet/Dockerfile if it has one)
-  fleet sandbox status                    Runtime, image, logins
+  fleet sandbox status                    Runtime, image, logins, network, limits, blocked requests
+  fleet config sandboxNetwork open|allowlist|<network>
+                                          open: full internet; allowlist: only model APIs and sandboxAllow
+  fleet config sandboxAllow "github.com,*.npmjs.org"   Extra hosts for allowlist mode
+  fleet config sandboxCpus 2 | sandboxMemory 4g | sandboxPids 512   Per-worker limits ("" for none)
 
 Persona (what shapes an agent's decisions: instructions, memory, skills, settings, MCP, hooks)
   fleet persona <task|lead> [--all]
@@ -72,6 +74,7 @@ Settings
       piBin, piModel                                  Pi
       leadHarness, leadModel, leadAnswersPermissions (off|on)
       sandbox (docker|podman), sandboxImage, sandboxShareLogins (off|on)
+      sandboxNetwork (open|allowlist|<network>), sandboxAllow, sandboxCpus, sandboxMemory, sandboxPids
 
 <task> is a task id or its first characters.`;
 
@@ -131,7 +134,7 @@ function printBoard(state: any) {
     for (const t of tasks) {
       const a = t.attempt;
       const bits = [t.id, `${t.title}${t.harness && t.harness !== "claude" ? ` (${t.harness})` : ""}`];
-      if (a) bits.push(`[${a.state}${a.connected ? "" : a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]`, a.branch, a.last_activity ?? "", ago(a.last_event_at));
+      if (a) bits.push(`[${a.state}${a.connected || a.headless ? "" : a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]`, a.branch, a.last_activity ?? "", ago(a.last_event_at));
       if (t.queuedReason) bits.push(t.queuedReason);
       console.log("  " + bits.filter(Boolean).join("  ·  "));
       printOpen(t.open);
@@ -144,7 +147,7 @@ function printBoard(state: any) {
     console.log("\nCandidates");
     for (const c of cands) console.log(`  ${c.id}  ${c.state}  → ${c.target}  ${c.detail ?? ""}`);
   }
-  if (!state.tasks.length) console.log('No tasks yet. Add one: fleet add "<what to do>" -c "<acceptance criterion>"');
+  if (!state.tasks.length) console.log('No tasks yet. Ask the lead for work: fleet ask "<what to do>" (start it first: fleet lead start)');
 }
 
 async function doctor() {
@@ -209,8 +212,63 @@ async function sandboxLines(repo: string, setting: (k: string) => string): Promi
         ? `logins: ${secrets.join(", ")} from ${path.join(fleetHome(), "sandbox.env")}`
         : `no logins for sandboxes: put keys (CLAUDE_CODE_OAUTH_TOKEN from claude setup-token, OPENAI_API_KEY, ...) in ${path.join(fleetHome(), "sandbox.env")}, or fleet config sandboxShareLogins on`,
   });
+  try {
+    const net = box.networkFrom(setting("sandboxNetwork"), setting("sandboxAllow"));
+    if (net.kind === "allowlist") {
+      lines.push({ ok: true, text: `network: allowlist through ${box.PROXY_NAME}; allowed ${net.hosts.join(", ")}` });
+      const denied = await box.recentDenials(chosen, 8).catch(() => [] as string[]);
+      if (denied.length) lines.push({ ok: null, text: `recently blocked: ${denied.map((d) => d.slice(5)).join(", ")}` });
+    } else if (net.kind === "named") lines.push({ ok: true, text: `network: ${net.name} (your network; the fleet does not filter it)` });
+    else lines.push({ ok: null, text: "network: open (full internet). fleet config sandboxNetwork allowlist to allow only model APIs" });
+  } catch (e) {
+    lines.push({ ok: false, text: `network: ${(e as Error).message}` });
+  }
+  try {
+    const r = box.resourcesFrom(setting);
+    const parts = [r.cpus && `${r.cpus} CPUs`, r.memory && `${r.memory} memory`, r.pids && `${r.pids} processes`].filter(Boolean);
+    lines.push({ ok: null, text: parts.length ? `limits per worker: ${parts.join(", ")}` : "limits per worker: none (sandboxCpus, sandboxMemory, sandboxPids)" });
+  } catch (e) {
+    lines.push({ ok: false, text: `limits: ${(e as Error).message}` });
+  }
   void repo;
   return lines;
+}
+
+async function printOutput(task: string | undefined, follow: boolean) {
+  if (!task) throw new Error("which task? fleet output <task>");
+  const t = await api("GET", `/api/tasks/${task}`);
+  const attempt = t.attempts?.[t.attempts.length - 1];
+  if (!attempt) throw new Error("this task has no attempt yet");
+  const info = readDaemonInfo(repoPaths(await g.repoRoot(process.cwd())))!;
+  const ctl = new AbortController();
+  const res = await fetch(`${info.url}/api/attempts/${attempt.id}/output`, { headers: { "x-fleet-client": "1" }, signal: ctl.signal });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const decoder = new TextDecoder();
+  let buf = "";
+  let quiet: NodeJS.Timeout | undefined;
+  const settle = () => {
+    if (follow) return;
+    clearTimeout(quiet);
+    quiet = setTimeout(() => ctl.abort(), 700); // the backlog arrives at once; stop when it pauses
+  };
+  settle();
+  try {
+    for await (const chunk of res.body as any) {
+      buf += decoder.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const ev = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const data = ev.split("\n").find((l) => l.startsWith("data: "));
+        if (!data) continue;
+        const line = JSON.parse(data.slice(6));
+        console.log(line.kind === "turn" ? `\n== ${line.text}` : line.kind === "tool" ? `  ${line.text}` : line.kind === "error" ? `  ! ${line.text}` : line.text);
+      }
+      settle();
+    }
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") throw e;
+  }
 }
 
 const KIND_ORDER = ["launch", "instructions", "memory", "skills", "agents", "commands", "rules", "settings", "mcp", "hooks", "plugins", "extensions"];
@@ -255,6 +313,7 @@ export async function main(argv: string[]) {
       all: { type: "boolean" },
       runtime: { type: "string" },
       fresh: { type: "boolean" },
+      follow: { type: "boolean", short: "f" },
       force: { type: "boolean" },
       check: { type: "string" },
       target: { type: "string" },
@@ -307,12 +366,12 @@ export async function main(argv: string[]) {
     }
     case "doctor":
       return doctor();
-    case "add": {
-      const prompt = positionals.join(" ");
-      if (values.harness && !isHarness(values.harness)) throw new Error(`unknown harness ${values.harness}: use claude, codex or pi`);
-      const t = await api("POST", "/api/tasks", { prompt, title: values.title, criteria: values.criteria ?? [], base: values.base, start: !values.hold, harness: values.harness, model: values.model });
-      return out(values.json ? t : `Added ${t.id} (${t.harness}): ${t.title}${values.hold ? " (held)" : ""}`);
-    }
+    case "add":
+      throw new Error(`tasks are created by the lead now. Ask it: fleet ask "${positionals.join(" ") || "<what to do>"}"`);
+    case "ask":
+      return out(await api("POST", "/api/lead/message", { text: positionals.join(" ") }));
+    case "output":
+      return printOutput(positionals[0], !!values.follow);
     case "lead": {
       const [sub, ...words] = positionals;
       if (!sub || sub === "status") {
@@ -369,7 +428,7 @@ export async function main(argv: string[]) {
     case "show":
       return out(await api("GET", `/api/tasks/${positionals[0]}`));
     case "say":
-      return out(await api("POST", `/api/tasks/${positionals[0]}/message`, { text: positionals.slice(1).join(" ") }));
+      throw new Error(`workers take messages only from the lead. Ask it: fleet ask "tell ${positionals[0] ?? "<task>"}: ${positionals.slice(1).join(" ") || "..."}"`);
     case "answer": {
       const [id, ...words] = positionals;
       const text = words.join(" ");

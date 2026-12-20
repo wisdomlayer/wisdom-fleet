@@ -27,12 +27,13 @@ export function readSeatInfo(file: string): SeatInfo | null {
 }
 
 /** Starts a detached seat host and waits until it has written its port and token. */
-export async function launchSeat(seatDir: string, cfg: Omit<SeatConfig, "infoFile" | "logFile">): Promise<SeatInfo> {
+export async function launchSeat(seatDir: string, cfg: Omit<SeatConfig, "infoFile" | "logFile"> & { logName?: string }): Promise<SeatInfo> {
   fs.mkdirSync(seatDir, { recursive: true });
   const infoFile = path.join(seatDir, "seat.json");
-  const logFile = path.join(seatDir, "terminal.log");
+  const { logName, ...rest } = cfg;
+  const logFile = path.join(seatDir, logName ?? "terminal.log");
   fs.rmSync(infoFile, { force: true });
-  const full: SeatConfig = { ...cfg, infoFile, logFile };
+  const full: SeatConfig = { ...rest, infoFile, logFile };
   const cfgFile = path.join(seatDir, "seat-config.json");
   fs.writeFileSync(cfgFile, JSON.stringify(full, null, 2));
   const errLog = fs.openSync(path.join(seatDir, "seat-host.err.log"), "a");
