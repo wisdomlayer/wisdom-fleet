@@ -28,6 +28,7 @@ import { ancestors, between } from "../persona.ts";
 import type { DoctorLine, HarnessAdapter, ScanContext, SeatLaunch, SeatPlan } from "./types.ts";
 import { displayArgs } from "./types.ts";
 import { gitTop, home, readJson, runnable, versionOf } from "./util.ts";
+import { IN, homeEnv } from "../sandbox.ts";
 
 const CONTEXT_FILES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
@@ -82,19 +83,23 @@ export const pi: HarnessAdapter = {
   prepare(plan: SeatPlan): SeatLaunch {
     fs.mkdirSync(plan.seatDir, { recursive: true });
     if (!plan.sessionId) throw new Error("Pi needs a session id from the fleet");
-    const cmd = this.command(plan.setting);
+    const boxed = !!plan.sandbox;
+    const cmd = boxed ? { command: "pi", args: [] as string[] } : this.command(plan.setting);
     const extension = path.join(SRC_DIR, "harness", "pi-extension.ts");
-    const args = [...cmd.args, "--session-id", plan.sessionId, "-e", extension, "--append-system-prompt", plan.instructions];
+    const args = [...cmd.args, "--session-id", plan.sessionId, "-e", boxed ? `${IN.src}/harness/pi-extension.ts` : extension, "--append-system-prompt", plan.instructions];
     if (plan.model) args.push("--model", plan.model);
     if (plan.role === "lead") args.push("--exclude-tools", "edit,write");
     const wisdomExt = wisdomPiExtension(plan.repo);
-    const env: Record<string, string> = {
-      ...plan.fleetEnv,
-      FLEET_NODE: process.execPath,
-      FLEET_BRIDGE: path.join(SRC_DIR, "bridge.ts"),
-      FLEET_REPO: plan.repo,
-      ...(wisdomExt && !sameDir(plan.cwd, plan.repo) ? { FLEET_WISDOM_PI_EXTENSION: wisdomExt } : {}),
-    };
+    // In a sandbox Wisdom's Pi extension cannot run (it lives on the host and writes to the host's ledger).
+    const env: Record<string, string> = boxed
+      ? { ...plan.fleetEnv, FLEET_NODE: "node", FLEET_BRIDGE: `${IN.src}/bridge.ts`, ...homeEnv("pi") }
+      : {
+          ...plan.fleetEnv,
+          FLEET_NODE: process.execPath,
+          FLEET_BRIDGE: path.join(SRC_DIR, "bridge.ts"),
+          FLEET_REPO: plan.repo,
+          ...(wisdomExt && !sameDir(plan.cwd, plan.repo) ? { FLEET_WISDOM_PI_EXTENSION: wisdomExt } : {}),
+        };
     return {
       command: cmd.command,
       args,
@@ -107,12 +112,12 @@ export const pi: HarnessAdapter = {
       ],
       notes: [
         ...(env.FLEET_WISDOM_PI_EXTENSION ? ["loads Wisdom's Pi extension from the main checkout so the worktree session is recorded"] : []),
-        ...(!wisdomExt ? ["Wisdom is not connected for Pi in this repo: its sessions will not be recorded"] : []),
+        ...(boxed ? ["runs in a sandbox; Wisdom does not record Pi sessions in a sandbox yet"] : !wisdomExt ? ["Wisdom is not connected for Pi in this repo: its sessions will not be recorded"] : []),
       ],
     };
   },
 
-  sources({ cwd, repo, env }: ScanContext): SourceSpec[] {
+  sources({ cwd, repo, env, home: homeDir }: ScanContext): SourceSpec[] {
     const a = agentDir(env);
     const out: SourceSpec[] = [];
     for (const n of CONTEXT_FILES) out.push({ kind: "instructions", scope: "user", label: `${n} (user)`, path: path.join(a, n), optional: true });
@@ -124,7 +129,7 @@ export const pi: HarnessAdapter = {
       { kind: "settings", scope: "user", label: "models.json (user)", path: path.join(a, "models.json"), optional: true },
       { kind: "extensions", scope: "user", label: "extensions (user)", path: path.join(a, "extensions"), dir: true, optional: true },
       { kind: "skills", scope: "user", label: "skills (user)", path: path.join(a, "skills"), dir: true, optional: true },
-      { kind: "skills", scope: "user", label: "skills (~/.agents/skills)", path: path.join(home(), ".agents", "skills"), dir: true, optional: true },
+      { kind: "skills", scope: "user", label: "skills (~/.agents/skills)", path: path.join(homeDir ?? home(), ".agents", "skills"), dir: true, optional: true },
       { kind: "commands", scope: "user", label: "prompts (user)", path: path.join(a, "prompts"), dir: true, optional: true },
     );
     for (const d of ancestors(cwd)) for (const n of ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]) out.push({ kind: "instructions", scope: "project", label: `${n} (${d})`, path: path.join(d, n), optional: true });

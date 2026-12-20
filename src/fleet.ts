@@ -25,6 +25,8 @@ import { codexHookStatus, hookFlags } from "./harness/codex.ts";
 import { hookCommand } from "./harness/claude.ts";
 import { diffPersona, PersonaStore, type PersonaChange, type PersonaItem, type SourceSpec } from "./persona.ts";
 import { leadInstructions, notice, workerInstructions } from "./lead.ts";
+import * as box from "./sandbox.ts";
+import { onPath } from "./harness/util.ts";
 
 export type FleetOptions = {
   db: Db;
@@ -55,6 +57,9 @@ export const DEFAULTS: Record<string, string> = {
   leadHarness: "",
   leadModel: "",
   leadAnswersPermissions: "off",
+  sandbox: "", // docker or podman: workers run in a container, without permission prompts
+  sandboxImage: box.DEFAULT_IMAGE,
+  sandboxShareLogins: "off", // on: copy your harness logins into each sandbox's private home
   checkCommand: "",
   setupCommand: "",
 };
@@ -230,7 +235,9 @@ export class Fleet extends EventEmitter {
       this.cancelInteractions(prev.id, "superseded by a new attempt");
     }
     // Bind the attempt to its worktree, branch and session before anything runs.
-    this.db.insertAttempt({ id, task_id: task.id, n, worktree, branch, session_id: sessionId, state: "starting", harness: task.harness });
+    // Workers run in a container when a sandbox runtime is set; the lead never does (it only reads).
+    const sandbox = task.role === "worker" ? box.runtimeFrom(this.setting("sandbox")) : null;
+    this.db.insertAttempt({ id, task_id: task.id, n, worktree, branch, session_id: sessionId, state: "starting", harness: task.harness, sandbox });
     this.db.updateTask(task.id, { current_attempt: id, status: "active" });
     this.log(id, "attempt.created", { task: task.id, n, worktree, branch, sessionId, harness: task.harness, fresh: opts.fresh });
 
@@ -287,18 +294,24 @@ export class Fleet extends EventEmitter {
     }
     // The task's own model, else the lead's, else the harness's default. `model` is Claude Code's (it predates the other harnesses).
     const model = task.model || (task.role === "lead" ? this.setting("leadModel") : "") || this.setting(attempt.harness === "claude" ? "model" : `${attempt.harness}Model`);
+    const rt = box.runtimeFrom(attempt.sandbox ?? "");
+    const hostHome = path.join(seatDir, "home");
+    const shareLogins = this.setting("sandboxShareLogins") === "on";
+    const seedNotes = rt ? box.seedHome(attempt.harness, hostHome, shareLogins) : [];
+    const daemonUrl = rt ? this.url.replace(/\/\/(127\.0\.0\.1|localhost)(?=[:/]|$)/, `//${box.hostAlias(rt)}`) : this.url;
     const plan = {
       attemptId,
       role: task.role,
       cwd: attempt.worktree,
       repo: this.repo,
-      seatDir,
+      // In a sandbox only the agent's own config is mounted (seatDir/agent), not the seat host's files.
+      seatDir: rt ? path.join(seatDir, "agent") : seatDir,
       sessionId: knownSession ? attempt.session_id : null,
       resume,
       firstPrompt,
       instructions: this.instructionsFor(task, attempt),
       fleetEnv: {
-        FLEET_URL: this.url,
+        FLEET_URL: daemonUrl,
         FLEET_TOKEN: this.seatToken(attempt.id),
         FLEET_ATTEMPT: attempt.id,
         FLEET_ROLE: task.role,
@@ -306,8 +319,27 @@ export class Fleet extends EventEmitter {
       },
       model,
       setting: (k: string) => this.setting(k),
+      sandbox: rt ? { runtime: rt, hostHome, shareLogins } : null,
     };
     const seat = adapter.prepare(plan);
+    if (rt) {
+      // Same harness, same arguments, inside the attempt's container.
+      const image = this.setting("sandboxImage");
+      if (!(await box.imageExists(rt, image))) throw new Error(`the sandbox image ${image} is not built yet: run fleet sandbox build`);
+      const name = box.containerName(attemptId);
+      await box.ensureContainer(rt, {
+        name,
+        image,
+        mounts: box.mountsFor({ worktree: attempt.worktree, repo: this.repo, hostHome, seatDir: plan.seatDir }),
+        labels: { "wisdom-fleet.attempt": attemptId, "wisdom-fleet.task": task.id },
+      });
+      const envFile = path.join(seatDir, "exec.env");
+      box.writeEnvFile(envFile, { ...box.gitEnv(attempt.worktree), ...box.sandboxSecrets(path.dirname(this.paths.root)), ...seat.env });
+      seat.args = box.execArgs({ name, envFile, command: seat.command, args: seat.args });
+      seat.command = onPath(rt) ?? rt;
+      seat.env = {};
+      seat.notes.push(`sandbox: ${rt} container ${name} (image ${image})`, ...seedNotes);
+    }
     this.snapshotPersona(attemptId, "launch", seat.launchSources);
     if (firstMessageId) {
       this.db.updateMessage(firstMessageId, "sent");
@@ -338,7 +370,7 @@ export class Fleet extends EventEmitter {
         }
       }, STARTUP_TIMEOUT_MS);
     }
-    if (attempt.harness === "codex" && this.setting("codexHookTrust") !== "bypass") void this.checkCodexHooks(attemptId, attempt.worktree);
+    if (attempt.harness === "codex" && !rt && this.setting("codexHookTrust") !== "bypass") void this.checkCodexHooks(attemptId, attempt.worktree);
   }
 
   /** Codex runs a hook only after the developer trusted it. Say so before the seat looks stuck. */
@@ -411,6 +443,7 @@ export class Fleet extends EventEmitter {
     for (const m of this.db.messagesFor(attemptId)) if (m.state === "sent") this.db.updateMessage(m.id, "uncertain");
     this.log(attemptId, "seat.exited", { code });
     this.snapshotPersonaSafe(attemptId, "exit");
+    this.stopSandbox(a);
     const task = this.db.getTask(a.task_id);
     if (task?.role === "worker" && wasRunning && !a.reported) this.notifyLead(`${task.id} (${task.title}): its agent process ended (exit ${code}) before it reported. control_task resume continues its session.`);
     this.changed("attempt");
@@ -733,7 +766,40 @@ export class Fleet extends EventEmitter {
   // ----------------------------------------------------------------- persona
 
   private sourcesFor(attempt: Attempt) {
+    if (box.runtimeFrom(attempt.sandbox ?? "")) {
+      // A sandboxed harness reads its private home, not the developer's.
+      const hostHome = path.join(this.paths.seats, attempt.id, "home");
+      return adapterFor(attempt.harness).sources({
+        cwd: attempt.worktree, repo: this.repo, env: box.hostHomeEnv(attempt.harness, hostHome), home: hostHome, agentCwd: box.IN.workspace, sandboxed: true,
+      });
+    }
     return adapterFor(attempt.harness).sources({ cwd: attempt.worktree, repo: this.repo, env: process.env as Record<string, string | undefined> });
+  }
+
+  private stopSandbox(a: Attempt) {
+    const rt = box.runtimeFrom(a.sandbox ?? "");
+    if (rt) void box.stopContainer(rt, box.containerName(a.id)).catch(() => {});
+  }
+
+  /** For a sandboxed seat, runs the repo's own hooks (Wisdom's recording) on the host, with container paths mapped to host paths. */
+  async relayHook(attemptId: string, event: Record<string, unknown>): Promise<void> {
+    const a = this.db.getAttempt(attemptId);
+    if (!a || !box.runtimeFrom(a.sandbox ?? "")) return;
+    try {
+      await box.relayHostHooks({
+        harness: a.harness,
+        repo: this.repo,
+        cwd: a.worktree,
+        event,
+        map: [
+          [box.IN.workspace, a.worktree],
+          [box.IN.home, path.join(this.paths.seats, a.id, "home")],
+          [box.IN.gitDir, path.join(this.repo, ".git")],
+        ],
+      });
+    } catch (e) {
+      this.log(attemptId, "relay.failed", { error: String(e).slice(0, 300) });
+    }
   }
 
   /** Records what shapes this agent's decisions now. The fleet's own launch inputs come from the launch snapshot. */
@@ -799,6 +865,7 @@ export class Fleet extends EventEmitter {
     for (const m of this.db.messagesFor(a.id)) if (m.state === "pending") this.db.updateMessage(m.id, "cancelled");
     const live = this.seats.get(a.id);
     live?.conn?.kill();
+    this.stopSandbox(a); // ends everything the agent started inside; its container and files are kept for a resume
     // Confirm: if the seat host is still there shortly after, end its process tree (ours only).
     setTimeout(() => {
       const cur = this.db.getAttempt(a.id);

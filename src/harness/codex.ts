@@ -35,6 +35,7 @@ import { hookCommand } from "./claude.ts";
 import type { DoctorLine, HarnessAdapter, ScanContext, SeatLaunch, SeatPlan } from "./types.ts";
 import { displayArgs } from "./types.ts";
 import { gitTop, home, hooksFrom, runnable, toToml, versionOf } from "./util.ts";
+import { IN, homeEnv } from "../sandbox.ts";
 
 export const CODEX_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "SessionEnd"];
 
@@ -48,11 +49,12 @@ function sameDir(a: string, b: string): boolean {
 }
 
 /** The `-c` flags that carry the fleet's hooks, plus the repo's own Codex hooks for a worktree seat. */
-export function hookFlags(repo: string, worktreeSeat: boolean): string[] {
+export function hookFlags(repo: string, worktreeSeat: boolean, inContainer = false): string[] {
   const groups: Record<string, unknown[]> = {};
-  if (worktreeSeat) for (const [ev, list] of Object.entries(hooksFrom(path.join(repo, ".codex", "hooks.json")))) if (Array.isArray(list)) groups[ev] = [...list];
+  // In a sandbox the repo's own hooks cannot run (they name host paths): the daemon runs them on the host.
+  if (worktreeSeat && !inContainer) for (const [ev, list] of Object.entries(hooksFrom(path.join(repo, ".codex", "hooks.json")))) if (Array.isArray(list)) groups[ev] = [...list];
   for (const ev of CODEX_HOOK_EVENTS) {
-    groups[ev] = [...(groups[ev] ?? []), { hooks: [{ type: "command", command: hookCommand(), timeout: ev === "PermissionRequest" ? 86_400 : 30 }] }];
+    groups[ev] = [...(groups[ev] ?? []), { hooks: [{ type: "command", command: hookCommand(inContainer), timeout: ev === "PermissionRequest" ? 86_400 : inContainer ? 60 : 30 }] }];
   }
   return Object.entries(groups).flatMap(([ev, list]) => ["-c", `hooks.${ev}=${toToml(list)}`]);
 }
@@ -119,46 +121,52 @@ export const codex: HarnessAdapter = {
   prepare(plan: SeatPlan): SeatLaunch {
     fs.mkdirSync(plan.seatDir, { recursive: true });
     const worktreeSeat = !sameDir(plan.cwd, plan.repo);
-    const cmd = this.command(plan.setting);
+    const boxed = !!plan.sandbox;
+    const cmd = boxed ? { command: "codex", args: [] as string[] } : this.command(plan.setting);
     const flags = [
       "-c", "check_for_update_on_startup=false",
       "-c", `developer_instructions=${toToml(plan.instructions)}`,
-      ...hookFlags(plan.repo, worktreeSeat),
-      "-c", `mcp_servers.fleet.command=${toToml(process.execPath)}`,
-      "-c", `mcp_servers.fleet.args=${toToml([path.join(SRC_DIR, "bridge.ts")])}`,
+      ...hookFlags(plan.repo, worktreeSeat, boxed),
+      "-c", `mcp_servers.fleet.command=${toToml(boxed ? "node" : process.execPath)}`,
+      "-c", `mcp_servers.fleet.args=${toToml([boxed ? `${IN.src}/bridge.ts` : path.join(SRC_DIR, "bridge.ts")])}`,
       "-c", `mcp_servers.fleet.env=${toToml(plan.fleetEnv)}`,
       "-c", "mcp_servers.fleet.tool_timeout_sec=86400",
       "-c", "mcp_servers.fleet.startup_timeout_sec=30",
     ];
     if (plan.model) flags.push("-m", plan.model);
-    const sandbox = plan.setting("codexSandbox");
-    if (sandbox) flags.push("-s", sandbox);
-    const approval = plan.setting("codexApproval");
-    if (approval) flags.push("-a", approval);
-    if (plan.setting("codexHookTrust") === "bypass") flags.push("--dangerously-bypass-hook-trust");
+    if (boxed) {
+      // The container is the boundary: no approvals, no nested Codex sandbox, and the fleet's own session hooks run untrusted-by-hash.
+      flags.push("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust");
+    } else {
+      const sandbox = plan.setting("codexSandbox");
+      if (sandbox) flags.push("-s", sandbox);
+      const approval = plan.setting("codexApproval");
+      if (approval) flags.push("-a", approval);
+      if (plan.setting("codexHookTrust") === "bypass") flags.push("--dangerously-bypass-hook-trust");
+    }
     const resuming = plan.resume && !!plan.sessionId;
     const args = [...cmd.args, ...(resuming ? ["resume", ...flags, plan.sessionId!] : flags)];
     if (plan.firstPrompt) args.push(plan.firstPrompt);
-    const hooksText = hookFlags(plan.repo, worktreeSeat).filter((_, i) => i % 2 === 1).join("\n");
+    const hooksText = hookFlags(plan.repo, worktreeSeat, boxed).filter((_, i) => i % 2 === 1).join("\n");
     return {
       command: cmd.command,
       args,
-      env: { ...plan.fleetEnv },
+      env: { ...plan.fleetEnv, ...(boxed ? homeEnv("codex") : {}) },
       promptInArgs: !!plan.firstPrompt,
       launchSources: [
         { kind: "launch", scope: "fleet", label: "Fleet instructions (-c developer_instructions)", text: plan.instructions },
         { kind: "launch", scope: "fleet", label: "Launch command", text: `${path.basename(cmd.command)} ${displayArgs(args.slice(cmd.args.length, plan.firstPrompt ? -1 : undefined))}` },
         { kind: "hooks", scope: "fleet", label: "Seat hooks (-c hooks.*)", text: hooksText },
-        { kind: "mcp", scope: "fleet", label: "Seat MCP server (-c mcp_servers.fleet)", text: `command = ${process.execPath}\nargs = ${path.join(SRC_DIR, "bridge.ts")}\nenv = FLEET_URL, FLEET_TOKEN, FLEET_ATTEMPT, FLEET_ROLE, FLEET_HARNESS` },
+        { kind: "mcp", scope: "fleet", label: "Seat MCP server (-c mcp_servers.fleet)", text: `command = ${boxed ? "node" : process.execPath}\nargs = ${boxed ? `${IN.src}/bridge.ts` : path.join(SRC_DIR, "bridge.ts")}\nenv = FLEET_URL, FLEET_TOKEN, FLEET_ATTEMPT, FLEET_ROLE, FLEET_HARNESS` },
       ],
       notes: [
-        ...(worktreeSeat ? ["carries the repo's .codex/hooks.json into the worktree as session flags"] : []),
+        ...(boxed ? ["runs in a sandbox without approvals; the repo's own Codex hooks run on the host"] : worktreeSeat ? ["carries the repo's .codex/hooks.json into the worktree as session flags"] : []),
         ...(plan.firstPrompt ? ["first message passed on the command line: Codex starts its session only on a prompt"] : []),
       ],
     };
   },
 
-  sources({ cwd, repo, env }: ScanContext): SourceSpec[] {
+  sources({ cwd, repo, env, home: homeDir }: ScanContext): SourceSpec[] {
     const h = codexHome(env);
     let configText = "";
     try {
@@ -172,7 +180,7 @@ export const codex: HarnessAdapter = {
       { kind: "settings", scope: "user", label: "config.toml (user)", path: path.join(h, "config.toml") },
       { kind: "rules", scope: "user", label: "rules (user)", path: path.join(h, "rules"), dir: true, optional: true },
       { kind: "skills", scope: "user", label: "skills (~/.codex/skills)", path: path.join(h, "skills"), dir: true, optional: true },
-      { kind: "skills", scope: "user", label: "skills (~/.agents/skills)", path: path.join(home(), ".agents", "skills"), dir: true, optional: true },
+      { kind: "skills", scope: "user", label: "skills (~/.agents/skills)", path: path.join(homeDir ?? home(), ".agents", "skills"), dir: true, optional: true },
       { kind: "commands", scope: "user", label: "prompts (user)", path: path.join(h, "prompts"), dir: true, optional: true },
       { kind: "agents", scope: "user", label: "agents (user)", path: path.join(h, "agents"), dir: true, optional: true },
       { kind: "hooks", scope: "user", label: "hooks.json (user)", path: path.join(h, "hooks.json"), optional: true },

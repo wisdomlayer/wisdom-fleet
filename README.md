@@ -44,6 +44,45 @@ Copies are kept by content hash in the fleet's state folder. Secret-looking valu
 settings, and every value under `env` and `headers`, are redacted before anything is stored.
 Credential files (`auth.json`, `.credentials.json`, keys, `.env`) are never read.
 
+## Sandboxes: workers that are not interrupted
+
+Run on your machine, an agent either stops at every command for your approval, or can reach
+everything your user account can. With a sandbox, each worker runs in its own Docker or Podman
+container and never asks: the container is the boundary.
+
+```sh
+fleet sandbox build              # the image: Node, git, Claude Code, Codex, Pi
+fleet config sandbox docker      # or podman; new workers start in containers
+fleet sandbox status
+```
+
+Inside the container the worker sees only:
+
+| Path | What | Access |
+|---|---|---|
+| `/workspace` | its worktree | read-write |
+| `/repo.git` | the repo's `.git`, so it can commit | read-write, except `config`, `hooks`, `info` and the worktree's links, which are read-only so nothing it plants there runs later on your machine |
+| `/home/agent` | a private home for this attempt (settings, sessions, memory) | read-write, kept for a resume |
+| `/fleet/src`, `/fleet/seat` | the fleet's hook and MCP bridge, and the seat's config | read-only |
+
+Your home folder, SSH keys, other repositories and logins stay outside. Claude Code runs with
+`--dangerously-skip-permissions`, Codex with approvals and its own sandbox off, Pi as usual. The
+worker still has the board, its terminal, `ask_human`, `report` and the lead: the fleet runs the
+same interactive harness through `docker exec -it`. The lead is never sandboxed (it cannot edit).
+
+- **Logins.** Put keys in `~/.wisdom-fleet/sandbox.env` (`CLAUDE_CODE_OAUTH_TOKEN` from
+  `claude setup-token`, `OPENAI_API_KEY`, ...; an empty value takes the daemon's environment), or
+  `fleet config sandboxShareLogins on` to copy your Claude Code, Codex and Pi logins into each
+  sandbox's private home. Either way the agent can read the login it runs with.
+- **Recording.** The repo's own hooks (Wisdom's) name host paths and cannot run inside. The daemon
+  runs them on the host for each event, with `/workspace` and `/home/agent` mapped to host paths, so
+  Claude Code and Codex workers are recorded as before. Pi workers in a sandbox are not recorded yet.
+- **Your tools.** The image has Node and git. A project that needs more adds `.fleet/Dockerfile`
+  starting `FROM wisdom-fleet-sandbox-base:latest`; `fleet sandbox build` builds both.
+- **Limits.** The network is open (the agent needs its model API), so a misled agent can still send
+  out what it can read: the worktree and the keys you pass in. A container shares the kernel of
+  Docker's VM, not your machine's.
+
 ## What it checks with Wisdom
 
 These two checks address the most common quality problems in parallel coding agents:

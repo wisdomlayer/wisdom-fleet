@@ -46,6 +46,8 @@ export type Attempt = {
   /** The harness's session id. Codex names its own on the first prompt: until then it is "pending-<attempt id>". */
   session_id: string;
   harness: HarnessId;
+  /** The container runtime this attempt runs in (docker or podman), or null when it runs on the host. */
+  sandbox: string | null;
   state: AttemptState;
   turns: number;
   seat_port: number | null;
@@ -172,6 +174,7 @@ const COLUMNS: [table: string, column: string, definition: string][] = [
   ["tasks", "created_by", "text not null default 'developer'"],
   ["attempts", "harness", "text not null default 'claude'"],
   ["messages", "source", "text not null default 'developer'"],
+  ["attempts", "sandbox", "text"],
 ];
 
 export function now(): string {
@@ -248,10 +251,10 @@ export class Db {
   }
 
   // ---- attempts ----
-  insertAttempt(a: Pick<Attempt, "id" | "task_id" | "n" | "worktree" | "branch" | "session_id" | "state" | "harness">) {
+  insertAttempt(a: Pick<Attempt, "id" | "task_id" | "n" | "worktree" | "branch" | "session_id" | "state" | "harness"> & { sandbox?: string | null }) {
     this.raw
-      .prepare("insert into attempts (id, task_id, n, worktree, branch, session_id, state, harness, started_at) values (?,?,?,?,?,?,?,?,?)")
-      .run(a.id, a.task_id, a.n, a.worktree, a.branch, a.session_id, a.state, a.harness, now());
+      .prepare("insert into attempts (id, task_id, n, worktree, branch, session_id, state, harness, sandbox, started_at) values (?,?,?,?,?,?,?,?,?,?)")
+      .run(a.id, a.task_id, a.n, a.worktree, a.branch, a.session_id, a.state, a.harness, a.sandbox ?? null, now());
   }
   getAttempt(id: string): Attempt | undefined {
     return this.raw.prepare("select * from attempts where id = ?").get(id) as Attempt | undefined;

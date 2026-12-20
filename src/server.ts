@@ -169,7 +169,11 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
 
   // ---------------------------------------------------------- internal (seats)
   // `seat` is the authenticated attempt: whatever a body claims, a seat acts only as itself.
-  route("POST", "/internal/hooks", (_q, _s, _m, b, seat) => fleet.onHook(seat, (b.event ?? {}) as Record<string, unknown>));
+  route("POST", "/internal/hooks", async (_q, _s, _m, b, seat) => {
+    const event = (b.event ?? {}) as Record<string, unknown>;
+    await fleet.relayHook(seat, event); // sandboxed seats: the repo's own hooks run here, on the host
+    return fleet.onHook(seat, event);
+  });
   route("POST", "/internal/interactions", (_q, _s, _m, b, seat) => {
     const i = fleet.openFromBridge(seat, "question", (b.payload ?? {}) as Record<string, unknown>);
     return { id: i.id };

@@ -103,6 +103,7 @@ function renderBoard() {
       const chips = [
         harnessChip(t.harness || "claude"),
         t.created_by === "lead" ? `<span class="chip">by lead</span>` : "",
+        a?.sandbox ? `<span class="chip good" title="Runs in a ${esc(a.sandbox)} container: no permission prompts, only its worktree is writable">sandbox</span>` : "",
         a ? `<span class="chip">${esc(a.state)}</span>` : "",
         a && !a.connected && ["starting", "idle", "working"].includes(a.state) ? `<span class="chip warn">unknown: not connected</span>` : "",
         t.report ? `<span class="chip">reported</span>` : "",
@@ -521,6 +522,9 @@ $("#dlg-land").addEventListener("close", async () => {
 
 const SETTINGS = [
   ["maxParallel", "Workers running at once"],
+  ["sandbox", "Sandbox for new workers: docker or podman (blank: run on this machine)"],
+  ["sandboxImage", "Sandbox image (build it with fleet sandbox build)"],
+  ["sandboxShareLogins", "Copy your harness logins into sandboxes (off or on)"],
   ["defaultHarness", "Default harness for new tasks (claude, codex or pi)"],
   ["checkCommand", "Check command (run on the combined commit before landing)"],
   ["setupCommand", "Setup command (run in each new worktree, e.g. npm ci)"],

@@ -12,6 +12,7 @@
 
 import type { HarnessId, Role } from "../db.ts";
 import type { SourceSpec } from "../persona.ts";
+import type { SandboxTarget } from "../sandbox.ts";
 
 export type SeatPlan = {
   attemptId: string;
@@ -32,6 +33,12 @@ export type SeatPlan = {
   fleetEnv: Record<string, string>;
   model: string;
   setting: (key: string) => string;
+  /**
+   * Set when the seat runs in a container. The adapter then names the in-container command
+   * (claude, codex, pi), writes paths as the agent sees them (/workspace, /fleet/seat, /fleet/src),
+   * runs without permission prompts, and leaves the repo's own hooks to the host relay.
+   */
+  sandbox: SandboxTarget | null;
 };
 
 export type SeatLaunch = {
@@ -50,6 +57,12 @@ export type ScanContext = {
   repo: string;
   /** The harness's environment, for its home-folder variables (CLAUDE_CONFIG_DIR, CODEX_HOME, PI_CODING_AGENT_DIR). */
   env: Record<string, string | undefined>;
+  /** The home folder the harness reads (a sandbox's private home), when it is not the developer's. */
+  home?: string;
+  /** The working folder as the harness sees it (/workspace in a sandbox); names its project folders. */
+  agentCwd?: string;
+  /** True in a sandbox: host-only places (managed policy on the host) do not apply. */
+  sandboxed?: boolean;
 };
 
 export type DoctorLine = { ok: boolean | null; text: string };

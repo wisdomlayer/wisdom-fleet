@@ -11,6 +11,8 @@ import * as g from "./git.ts";
 import { resolveWisdomCli } from "./wisdom.ts";
 import { DEFAULTS } from "./fleet.ts";
 import { ADAPTERS, isHarness } from "./harness/index.ts";
+import * as box from "./sandbox.ts";
+import { fleetHome } from "./paths.ts";
 
 const DEFAULT_PORT = Number(process.env.FLEET_PORT ?? 7480);
 
@@ -53,6 +55,11 @@ Review and land
   fleet rm <task> [--force]       Remove worktrees and branches; lists what would be lost first
   fleet archive <task>            Hide from the board, delete nothing
 
+Sandbox (workers in Docker or Podman containers: no permission prompts, only their worktree writable)
+  fleet config sandbox docker|podman|""   Turn sandboxing on for new workers ("" turns it off)
+  fleet sandbox build [--runtime R]       Build the image (the repo's .fleet/Dockerfile if it has one)
+  fleet sandbox status                    Runtime, image, logins
+
 Persona (what shapes an agent's decisions: instructions, memory, skills, settings, MCP, hooks)
   fleet persona <task|lead> [--all]
                                   What the agent was launched with, and what changed since
@@ -64,6 +71,7 @@ Settings
       codexBin, codexModel, codexSandbox, codexApproval, codexHookTrust (review|bypass)
       piBin, piModel                                  Pi
       leadHarness, leadModel, leadAnswersPermissions (off|on)
+      sandbox (docker|podman), sandboxImage, sandboxShareLogins (off|on)
 
 <task> is a task id or its first characters.`;
 
@@ -164,6 +172,8 @@ async function doctor() {
     console.log(`\n${a.label}`);
     for (const line of await a.doctor(repo, setting)) console.log(`  ${ok(line.ok)}${line.text}`);
   }
+  console.log("\nSandbox");
+  for (const line of await sandboxLines(repo, setting)) console.log(`  ${ok(line.ok)}${line.text}`);
   console.log("");
   try {
     const { createRequire } = await import("node:module");
@@ -175,6 +185,34 @@ async function doctor() {
   console.log(info ? `${ok(true)}daemon running at ${info.url}` : `     daemon not running: fleet up`);
 }
 
+async function sandboxLines(repo: string, setting: (k: string) => string): Promise<{ ok: boolean | null; text: string }[]> {
+  const chosen = box.runtimeFrom(setting("sandbox"));
+  const lines: { ok: boolean | null; text: string }[] = [];
+  for (const rt of ["docker", "podman"] as const) {
+    const v = await box.runtimeVersion(rt);
+    if (v || rt === chosen) lines.push({ ok: v ? true : rt === chosen ? false : null, text: v ? `${rt} ${v}` : `${rt} is not installed or not running${rt === chosen ? ": start it, or fleet config sandbox \"\"" : ""}` });
+  }
+  if (!chosen) {
+    lines.push({ ok: null, text: "workers run on this machine (no sandbox): fleet config sandbox docker to contain them" });
+    return lines;
+  }
+  const image = setting("sandboxImage") || box.DEFAULT_IMAGE;
+  const built = await box.imageExists(chosen, image);
+  lines.push({ ok: built, text: built ? `image ${image}` : `image ${image} is not built: fleet sandbox build` });
+  const secrets = Object.keys(box.sandboxSecrets(fleetHome()));
+  const share = setting("sandboxShareLogins") === "on";
+  lines.push({
+    ok: secrets.length > 0 || share ? true : false,
+    text: share
+      ? `logins: your Claude Code, Codex and Pi logins are copied into each sandbox${secrets.length ? `, plus ${secrets.join(", ")}` : ""}`
+      : secrets.length
+        ? `logins: ${secrets.join(", ")} from ${path.join(fleetHome(), "sandbox.env")}`
+        : `no logins for sandboxes: put keys (CLAUDE_CODE_OAUTH_TOKEN from claude setup-token, OPENAI_API_KEY, ...) in ${path.join(fleetHome(), "sandbox.env")}, or fleet config sandboxShareLogins on`,
+  });
+  void repo;
+  return lines;
+}
+
 const KIND_ORDER = ["launch", "instructions", "memory", "skills", "agents", "commands", "rules", "settings", "mcp", "hooks", "plugins", "extensions"];
 
 function printPersona(p: any, all: boolean) {
@@ -184,7 +222,7 @@ function printPersona(p: any, all: boolean) {
   for (const k of kinds) {
     console.log(`\n${k}`);
     for (const i of items.filter((x) => x.kind === k)) {
-      const size = i.exists ? (i.bytes >= 1024 ? `${Math.round(i.bytes / 1024)} KB` : `${i.bytes} B`) : "missing";
+      const size = !i.exists ? "missing" : i.bytes === undefined ? "" : (i.bytes >= 1024 ? `${Math.round(i.bytes / 1024)} KB` : `${i.bytes} B`);
       const flags = [i.redacted && "redacted", i.truncated && "truncated", i.note].filter(Boolean).join(", ");
       console.log(`  [${i.scope}] ${i.label}${i.file ? ` / ${i.file}` : ""}  ${size}${flags ? `  (${flags})` : ""}\n      ${i.path}`);
     }
@@ -215,6 +253,7 @@ export async function main(argv: string[]) {
       harness: { type: "string" },
       model: { type: "string" },
       all: { type: "boolean" },
+      runtime: { type: "string" },
       fresh: { type: "boolean" },
       force: { type: "boolean" },
       check: { type: "string" },
@@ -288,6 +327,35 @@ export async function main(argv: string[]) {
       if (sub === "stop") return out(await api("POST", "/api/lead/stop"));
       if (sub === "say") return out(await api("POST", "/api/lead/message", { text: words.join(" ") }));
       throw new Error(`unknown lead command ${sub}: use start, say, stop or status`);
+    }
+    case "sandbox": {
+      const repo = await g.repoRoot(process.cwd());
+      let stored: Record<string, string> = {};
+      if (readDaemonInfo(repoPaths(repo))) stored = await api("GET", "/api/settings").catch(() => ({}));
+      const setting = (k: string) => stored[k] || DEFAULTS[k] || "";
+      const sub = positionals[0] ?? "status";
+      if (sub === "status") {
+        for (const line of await sandboxLines(repo, setting)) console.log(`${line.ok === null ? "    " : line.ok ? "ok  " : "FIX "}${line.text}`);
+        return;
+      }
+      if (sub === "build") {
+        const rt = box.runtimeFrom(values.runtime ?? "") ?? box.runtimeFrom(setting("sandbox")) ?? "docker";
+        if (!(await box.runtimeVersion(rt))) throw new Error(`${rt} is not running: start it first`);
+        const image = setting("sandboxImage") || box.DEFAULT_IMAGE;
+        const own = path.join(repo, ".fleet");
+        const context = fs.existsSync(path.join(own, "Dockerfile")) ? own : box.DOCKERFILE_DIR;
+        if (context === own && image === box.DEFAULT_IMAGE) {
+          // The project's image starts FROM the fleet's: build that first.
+          console.log(`Building the base image ${box.DEFAULT_IMAGE} ...`);
+          const code = await box.buildImage(rt, `${box.DEFAULT_IMAGE.split(":")[0]}-base:latest`, box.DOCKERFILE_DIR, (l) => console.log(`  ${l}`));
+          if (code !== 0) throw new Error("the base image did not build");
+        }
+        console.log(`Building ${image} with ${rt} from ${context} ...`);
+        const code = await box.buildImage(rt, image, context, (l) => console.log(`  ${l}`));
+        if (code !== 0) throw new Error(`the build failed (exit ${code})`);
+        return console.log(`Built ${image}. Turn sandboxes on for new workers: fleet config sandbox ${rt}`);
+      }
+      throw new Error(`unknown sandbox command ${sub}: use build or status`);
     }
     case "persona": {
       const p = await api("GET", `/api/tasks/${positionals[0] ?? "lead"}/persona`);

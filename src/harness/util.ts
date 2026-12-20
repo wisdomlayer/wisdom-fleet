@@ -96,8 +96,9 @@ export function hooksFrom(file: string): Record<string, unknown[]> {
 }
 
 /** Claude Code's folder name for a project path: every character that is not a letter or digit becomes "-". */
-export function claudeProjectDir(p: string): string {
-  return path.resolve(p).replace(/[^a-zA-Z0-9]/g, "-");
+/** Claude Code's project folder name for a working folder. `resolve: false` for a path inside a container (/workspace). */
+export function claudeProjectDir(p: string, resolve = true): string {
+  return (resolve ? path.resolve(p) : p).replace(/[^a-zA-Z0-9]/g, "-");
 }
 
 /** A child of `dir` whose name matches `name` ignoring case (Claude's project folders differ in drive-letter case). */

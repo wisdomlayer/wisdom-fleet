@@ -24,10 +24,12 @@ function clip(text: string, max = MAX_TEXT): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n… (${text.length - max} more characters; ask for a narrower position)`;
 }
 
-export function workerInstructions(task: Task, attempt: { worktree: string; branch: string }, hasLead: boolean): string {
+export function workerInstructions(task: Task, attempt: { worktree: string; branch: string; sandbox?: string | null }, hasLead: boolean): string {
   return [
     `You are one worker in a Wisdom Fleet: several coding agents work on this repository in parallel, each in its own git worktree.`,
-    `Your task: ${task.id} (${task.title}). Your worktree: ${attempt.worktree} on branch ${attempt.branch}. Change files only inside it.`,
+    attempt.sandbox
+      ? `Your task: ${task.id} (${task.title}). You run in a sandbox (a container): your worktree is /workspace on branch ${attempt.branch}, and only it is writable. You can run commands without asking; the developer's credentials and other repositories are not available.`
+      : `Your task: ${task.id} (${task.title}). Your worktree: ${attempt.worktree} on branch ${attempt.branch}. Change files only inside it.`,
     `Do not commit, push, merge or switch branches: the developer reviews your diff and the fleet lands it.`,
     hasLead
       ? `When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead sees it first and answers or asks the developer. Messages that start with [lead] come from the lead, who works for the developer.`

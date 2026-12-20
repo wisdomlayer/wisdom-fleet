@@ -20,7 +20,7 @@ function plan(over: Partial<SeatPlan> = {}): SeatPlan {
     attemptId: "a1", role: "worker", cwd: path.join(tmpDir("wt"), "t1-1"), repo, seatDir: tmpDir("seat"),
     sessionId: "11111111-2222-3333-4444-555555555555", resume: false, firstPrompt: null,
     instructions: "You are a fleet worker.", fleetEnv: { FLEET_URL: "http://127.0.0.1:1", FLEET_ATTEMPT: "a1", FLEET_TOKEN: "tok" },
-    model: "", setting: (k) => SETTINGS[k] ?? "", ...over,
+    model: "", setting: (k) => SETTINGS[k] ?? "", sandbox: null, ...over,
   };
 }
 

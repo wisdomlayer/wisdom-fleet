@@ -8,6 +8,7 @@ import path from "node:path";
 import { shortId, type Candidate } from "./db.ts";
 import type { Fleet } from "./fleet.ts";
 import * as g from "./git.ts";
+import { containerName, removeContainer, runtimeFrom } from "./sandbox.ts";
 
 const LIVE = ["starting", "idle", "working"];
 
@@ -194,6 +195,10 @@ export async function removeTask(fleet: Fleet, taskId: string, opts: { force?: b
   if (!opts.force && preview.some((p) => !p.safe)) return { removed: false, preview };
   for (const a of fleet.db.attemptsFor(task.id)) if (LIVE.includes(a.state)) await fleet.stop(a.id);
   await new Promise((r) => setTimeout(r, 1500));
+  for (const a of fleet.db.attemptsFor(task.id)) {
+    const rt = runtimeFrom(a.sandbox ?? "");
+    if (rt) await removeContainer(rt, containerName(a.id)); // the sandbox and everything the agent started in it
+  }
   for (const p of preview) {
     // Only folders the fleet created under its own worktrees folder are ever removed.
     if (p.worktree && !path.relative(fleet.paths.worktrees, p.worktree).startsWith("..")) await g.removeWorktree(fleet.repo, p.worktree);
