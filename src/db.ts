@@ -2,6 +2,7 @@
 // Wisdom's ledger stays the append-only evidence; this database holds tasks, attempts,
 // pending human interactions, messages and landing candidates.
 
+import type { IntentBody } from "./intents.ts";
 import { DatabaseSync } from "node:sqlite";
 
 export type TaskStatus = "queued" | "active" | "landed" | "archived";
@@ -27,6 +28,8 @@ export type Task = {
   model: string | null;
   /** The factory persona this task's workers take (.fleet/factory.yaml), if any. */
   persona: string | null;
+  /** Sessions (full ids) the lead opened to this worker in full; others it knows by their intents. */
+  sessions: string[];
   /** The lead's session and turn that created it, e.g. "175e51c4 t14". */
   instructed_by: string | null;
   created_by: string;
@@ -98,6 +101,21 @@ export type Message = {
   sent_at: string | null;
 };
 
+/** A session's cited summary (see intents.ts). `body` is null while no run has produced a valid one. */
+export type IntentRow = {
+  session_id: string;
+  attempt_id: string;
+  body: IntentBody | null;
+  upto_turn: number;
+  /** The session's last event when this was written: a later one makes it due again. */
+  covers_event_at: string;
+  model: string;
+  unmentioned: number[];
+  error: string | null;
+  edited_by: string | null;
+  created_at: string;
+};
+
 /** One recorded snapshot of what shapes an agent's decisions (see persona.ts). */
 export type PersonaRow = {
   id: number;
@@ -167,6 +185,10 @@ create table if not exists personas (
   id integer primary key autoincrement, attempt_id text not null references attempts(id), phase text not null,
   harness text not null, items text not null, created_at text not null
 );
+create table if not exists intents (
+  session_id text primary key, attempt_id text not null, body text, upto_turn integer not null, covers_event_at text not null,
+  model text not null, unmentioned text not null default '[]', error text, edited_by text, created_at text not null
+);
 create index if not exists events_attempt on events(attempt_id, id);
 create index if not exists personas_attempt on personas(attempt_id, id);
 `;
@@ -184,6 +206,7 @@ const COLUMNS: [table: string, column: string, definition: string][] = [
   // The lead's session and turn behind a task or message, for the source of a memory: "175e51c4 t14".
   ["tasks", "instructed_by", "text"],
   ["messages", "instructed_by", "text"],
+  ["tasks", "sessions", "text not null default '[]'"],
 ];
 
 export function now(): string {
@@ -238,13 +261,13 @@ export class Db {
 
   // ---- tasks ----
   private task(r: Row): Task {
-    return { ...(r as unknown as Task), criteria: parse<string[]>(r.criteria, []) };
+    return { ...(r as unknown as Task), criteria: parse<string[]>(r.criteria, []), sessions: parse<string[]>(r.sessions, []) };
   }
-  insertTask(t: Omit<Task, "created_at" | "updated_at" | "current_attempt" | "persona" | "instructed_by"> & { persona?: string | null; instructed_by?: string | null }) {
+  insertTask(t: Omit<Task, "created_at" | "updated_at" | "current_attempt" | "persona" | "instructed_by" | "sessions"> & { persona?: string | null; instructed_by?: string | null; sessions?: string[] }) {
     const at = now();
     this.raw
-      .prepare("insert into tasks (id, title, prompt, criteria, base_ref, base_commit, status, harness, role, model, persona, instructed_by, created_by, created_at, updated_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(t.id, t.title, t.prompt, JSON.stringify(t.criteria), t.base_ref, t.base_commit, t.status, t.harness, t.role, t.model, t.persona ?? null, t.instructed_by ?? null, t.created_by, at, at);
+      .prepare("insert into tasks (id, title, prompt, criteria, base_ref, base_commit, status, harness, role, model, persona, instructed_by, sessions, created_by, created_at, updated_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(t.id, t.title, t.prompt, JSON.stringify(t.criteria), t.base_ref, t.base_commit, t.status, t.harness, t.role, t.model, t.persona ?? null, t.instructed_by ?? null, JSON.stringify(t.sessions ?? []), t.created_by, at, at);
   }
   getTask(id: string): Task | undefined {
     const r = this.raw.prepare("select * from tasks where id = ?").get(id) as Row | undefined;
@@ -265,6 +288,20 @@ export class Db {
       .prepare("insert into attempts (id, task_id, n, worktree, branch, session_id, state, harness, sandbox, started_at) values (?,?,?,?,?,?,?,?,?,?)")
       .run(a.id, a.task_id, a.n, a.worktree, a.branch, a.session_id, a.state, a.harness, a.sandbox ?? null, now());
   }
+  setTaskSessions(id: string, sessions: string[]) {
+    this.raw.prepare("update tasks set sessions = ? where id = ?").run(JSON.stringify(sessions), id);
+  }
+
+  getIntent(sessionId: string): IntentRow | undefined {
+    const r = this.raw.prepare("select * from intents where session_id = ?").get(sessionId) as Row | undefined;
+    return r && ({ ...r, body: r.body ? JSON.parse(r.body as string) : null, unmentioned: JSON.parse(r.unmentioned as string) } as unknown as IntentRow);
+  }
+  saveIntent(i: IntentRow) {
+    this.raw
+      .prepare("insert or replace into intents (session_id, attempt_id, body, upto_turn, covers_event_at, model, unmentioned, error, edited_by, created_at) values (?,?,?,?,?,?,?,?,?,?)")
+      .run(i.session_id, i.attempt_id, i.body && JSON.stringify(i.body), i.upto_turn, i.covers_event_at, i.model, JSON.stringify(i.unmentioned), i.error, i.edited_by, i.created_at);
+  }
+
   getAttempt(id: string): Attempt | undefined {
     return this.raw.prepare("select * from attempts where id = ?").get(id) as Attempt | undefined;
   }

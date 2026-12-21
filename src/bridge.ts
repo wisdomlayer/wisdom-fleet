@@ -2,7 +2,8 @@
 // --mcp-config, Codex via -c mcp_servers.fleet, Pi via the fleet extension). Hand-written JSON-RPC.
 //
 // A worker gets ask_human (a question that waits in the inbox while other agents keep running),
-// remember (a fact for later workers; the fleet adds its source) and report (a structured claim the
+// read_intent and read_session (earlier sessions), remember (a fact for later workers; the fleet adds
+// its source) and report (a structured claim the
 // fleet checks against Wisdom's evidence). The lead gets the
 // tools to run the fleet (tools.ts); its calls are carried out by the daemon.
 // Permission prompts do not come through here: the harness's PermissionRequest hook carries them.
@@ -64,6 +65,10 @@ export async function callTool(name: string, args: Json): Promise<string> {
   }
   if (name === "remember" && ROLE !== "lead") {
     const r = await post("/internal/memory", { fact: args.fact });
+    return String(r.text ?? "");
+  }
+  if ((name === "read_intent" || name === "read_session") && ROLE !== "lead") {
+    const r = await post("/internal/worker", { tool: name, args });
     return String(r.text ?? "");
   }
   if (ROLE === "lead" && TOOLS.some((t) => t.name === name)) {

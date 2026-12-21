@@ -18,6 +18,7 @@ import { rosterText } from "./factory.ts";
 import { LEAD_TOOLS } from "./tools.ts";
 import { buildCandidate } from "./land.ts";
 import { cite, forget, knowledgeText, recordedTurns, savePolicy } from "./knowledge.ts";
+import type { IntentBody } from "./intents.ts";
 import { runWisdom } from "./wisdom.ts";
 import { summarizePersona, type PersonaItem } from "./persona.ts";
 
@@ -38,6 +39,7 @@ export function workerInstructions(task: Task, attempt: { worktree: string; bran
     hasLead
       ? `You run headless: nobody watches your output or can answer a prompt in your terminal. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers, or asks the developer for you. Messages that start with [lead] come from the lead, who works for the developer; [fleet] messages come from the fleet.`
       : `You run headless: nobody watches your output. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers it when it runs. Other workers keep running meanwhile.`,
+    `Earlier sessions of this fleet have intents: short summaries with turn positions. When earlier work matters to your task, call the fleet tool read_intent. Do not read a session in full (read_session, or the wisdom command) unless the lead gave you that session for this task.`,
     `Before you finish, run the project's tests or checks AFTER your last edit. Then call the fleet tool report: list every acceptance criterion with an honest status (done, partial, not_done), cite files, and list the check commands you ran. If you had to find something out that a later worker would otherwise have to find out again (how a command must be run, a misleading error, a trap), save it with the fleet tool remember before you report: other workers never see your report. The fleet compares your report with the recorded evidence.`,
   ].join("\n");
 }
@@ -56,6 +58,7 @@ export function leadInstructions(fleet: Fleet): string {
       : `Permission requests (a worker wants to run or change something that needs approval) are the developer's decision. Ask them here, then pass on exactly what they decide with answer_worker (allow true or false). Never decide one yourself.`,
     `Stop a worker that is going the wrong way (control_task stop) and retry it with clearer instructions when needed. Use worker_persona when a worker behaves unexpectedly: it shows the instructions, memory and skills that worker loaded.`,
     `The developer's standing decisions are policies (.fleet/policies.md). Follow them instead of asking again. When the developer decides something that should last ("always", "never", "from now on"), or gives the same answer a second time, save it with save_policy: cite every turn of your session where it was discussed (my_turns lists them), and tell the developer in one line. When they change their mind, save the new rule with replaces. A one-time decision is not a policy.`,
+    `A session that has been quiet for a while gets an intent: a cited summary by a small model. Start from it (read_intent) before you open an old session, your own earlier ones included. You keep intents right: when one is wrong or misses what matters, check the turns and correct it (write_intent). Workers read intents too; give one a whole session (sessions, in create_task or message_worker) only when its intent is not enough.`,
     `Workers save what they learn about the project as memories (.fleet/memory.md). Remove one that is wrong with forget.`,
     `Landing is the developer's decision. When work is ready, call prepare_landing: the fleet combines the chosen tasks and checks the combined commit. Then tell the developer the candidate id and the result; they approve it.`,
     `Harnesses available: ${HARNESSES.join(", ")}. Keep your reports to the developer short: what is done, what is verified, what is open, what needs them.`,
@@ -158,6 +161,7 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
     for (const [k, v] of Object.entries(args)) if (props[k].type === "array" && !Array.isArray(v)) throw new Error(`${tool}: ${k} must be a list`);
   }
   const s = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : "");
+  const list = (k: string) => (Array.isArray(args[k]) ? (args[k] as unknown[]).map(String) : []);
   const workerTask = (id: string) => {
     const t = fleet.getTask(id);
     if (t.role === "lead") throw new Error("that is the lead's own task");
@@ -177,6 +181,7 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
         start: args.start !== false,
         createdBy: "lead",
         instructedBy: await fleet.turnOf(leadAttempt),
+        sessions: list("sessions"),
       });
       return `Created ${t.id} (${t.title})${t.persona ? ` as ${t.persona}` : ""} on ${t.harness}${args.start === false ? ", held" : `; ${fleet.queuedReason(t) ?? "starting"}`}.`;
     }
@@ -197,6 +202,8 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
     }
     case "message_worker": {
       const t = workerTask(s("task"));
+      const given = fleet.intents.grants(list("sessions"));
+      if (given.length) fleet.db.setTaskSessions(t.id, [...new Set([...t.sessions, ...given])]);
       const m = fleet.sendMessage(t.id, s("text"), "lead", await fleet.turnOf(leadAttempt));
       return `Saved message ${m.id} for ${t.id}; it runs as the worker's next turn.`;
     }
@@ -244,6 +251,15 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
     }
     case "worker_persona":
       return personaText(fleet, workerTask(s("task")).id);
+    case "read_intent":
+      return s("session") ? fleet.intents.read(s("session")) : fleet.intents.index();
+    case "write_intent": {
+      const a = fleet.intents.attempt(s("session"));
+      const { session: _session, ...fields } = args;
+      if (Object.keys(fields).length) await fleet.intents.correct(a, fields as Partial<IntentBody>);
+      else await fleet.intents.write(a);
+      return fleet.intents.read(a.session_id);
+    }
     case "my_turns": {
       const turns = await recordedTurns(fleet.repo, fleet.db.getAttempt(leadAttempt)!.session_id);
       if (!turns) return "Wisdom has no recording of your session.";

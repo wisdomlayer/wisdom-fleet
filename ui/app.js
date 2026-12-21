@@ -151,7 +151,7 @@ function currentTask() {
 }
 
 const isLead = (t) => t && (t.id === "lead" || t.role === "lead");
-const tabsFor = (t) => (isLead(t) ? ["terminal", "persona", "activity"] : ["output", "diff", "evidence", "persona", "activity"]);
+const tabsFor = (t) => (isLead(t) ? ["terminal", "intent", "persona", "activity"] : ["output", "diff", "evidence", "intent", "persona", "activity"]);
 
 function inboxHtml(t) {
   // Workers are headless: their questions and permission requests go to the lead, which answers them
@@ -395,6 +395,7 @@ function renderPane() {
   if (tab === "diff") return renderDiff(pane, t);
   if (tab === "evidence") return renderEvidence(true);
   if (tab === "activity") return renderActivity(pane, t);
+  if (tab === "intent") return renderIntent(pane, t);
   if (tab === "persona") return renderPersona(pane, t);
 }
 
@@ -404,6 +405,16 @@ const KIND_LABEL = {
   rules: "Rules", settings: "Settings", mcp: "MCP servers", hooks: "Hooks", plugins: "Plugins", extensions: "Extensions", launch: "From the fleet at launch",
 };
 const size = (n) => (n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+
+async function renderIntent(pane, t, write) {
+  if (!t.attempt) return (pane.innerHTML = `<div class="muted" style="padding:12px">Not started yet.</div>`);
+  pane.innerHTML = `<div class="muted">${write ? "Reading the session and writing its intent. This can take a minute…" : "Loading…"}</div>`;
+  const r = await act(() => api(write ? "POST" : "GET", `/api/intents/${t.attempt.id}`, write ? {} : undefined), write && "Written");
+  if (tab !== "intent" || currentTask()?.id !== t.id || !pane.isConnected) return;
+  if (!r) return write ? renderIntent(pane, t) : undefined;
+  pane.innerHTML = `<div style="margin-bottom:8px"><button data-write>Write it now</button></div><pre style="white-space:pre-wrap">${esc(r.text)}</pre>`;
+  $("button[data-write]", pane).addEventListener("click", () => renderIntent(pane, t, true));
+}
 
 async function renderPersona(pane, t) {
   if (!t.attempt) return (pane.innerHTML = `<div class="muted" style="padding:12px">Not started yet: the persona is recorded when the agent launches.</div>`);
@@ -554,6 +565,8 @@ const SETTINGS = [
   ["sandboxMemory", "Memory per sandboxed worker (blank: no limit; e.g. 4g)"],
   ["sandboxPids", "Processes per sandboxed worker (blank: no limit; e.g. 512)"],
   ["defaultHarness", "Default harness for new tasks (claude, codex or pi)"],
+  ["intentAfterHours", "Hours a session must be quiet before its intent is written (0: never)"],
+  ["intentModel", "Model that writes intents (Claude Code runs it)"],
   ["checkCommand", "Check command (run on the combined commit before landing)"],
   ["setupCommand", "Setup command (run in each new worktree, e.g. npm ci)"],
   ["leadHarness", "Lead's harness (blank: the default harness)"],

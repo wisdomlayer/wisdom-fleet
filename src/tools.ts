@@ -1,6 +1,6 @@
 // The fleet's MCP tools, by role. Kept free of other imports: the MCP bridge loads it in every seat.
 //
-// A worker gets three tools: ask_human, remember and report. The lead gets the tools to run the fleet:
+// A worker gets ask_human, remember and report, and read_intent and read_session for earlier work. The lead gets the tools to run the fleet:
 // it is the only agent that can start, stop or message workers, so workers never talk to
 // each other directly.
 
@@ -60,9 +60,55 @@ export const REPORT = {
   },
 };
 
+export const READ_INTENT = {
+  name: "read_intent",
+  description:
+    "What an earlier session of this fleet was about, before you open it: its goal, outcome, which turns to read or skip, and " +
+    "what is still open, with turn positions. Without session: the list of sessions that have one. It is a summary by a small " +
+    "model, not evidence.",
+  inputSchema: {
+    type: "object",
+    properties: { session: { type: "string", description: 'A session id (its first 8 or more characters), a task id for its latest session, or "lead".' } },
+  },
+};
+
+const READ_SESSION = {
+  name: "read_session",
+  description:
+    "Read an earlier session in full. Works only for sessions the lead gave you for this task (and your own). " +
+    'Without position: its turns. With position: one turn ("t3") or one call ("t3/c2").',
+  inputSchema: { type: "object", properties: { session: { type: "string" }, position: { type: "string" } }, required: ["session"] },
+};
+
 const task = { type: "string", description: "Task id (or its first characters)." };
 
+const sessions = {
+  type: "array",
+  items: { type: "string" },
+  description: "Earlier sessions this worker may read in full (session or task ids). It can read every intent without this; give one only when the intent is not enough.",
+};
+const cited = { type: "object", properties: { text: { type: "string" }, turns: { type: "array", items: { type: "string" } } }, required: ["text", "turns"] };
+
 export const LEAD_TOOLS = [
+  READ_INTENT,
+  {
+    name: "write_intent",
+    description:
+      "Write a session's intent now instead of waiting for it to go quiet. With goal, outcome, read, skip or open: correct those " +
+      'parts of the existing intent, after you checked the turns. Each point is {text, turns: ["t3", "t3/c2", "t5-t9"]}.',
+    inputSchema: {
+      type: "object",
+      properties: {
+        session: READ_INTENT.inputSchema.properties.session,
+        goal: cited,
+        outcome: cited,
+        read: { type: "array", items: cited },
+        skip: { type: "array", items: cited },
+        open: { type: "array", items: cited },
+      },
+      required: ["session"],
+    },
+  },
   {
     name: "fleet_status",
     description: "The whole fleet now: every task with its harness, state, last activity, open requests, report and check verdicts, and landing candidates.",
@@ -85,6 +131,7 @@ export const LEAD_TOOLS = [
           type: "string",
           description: "The factory persona this worker takes (see the roster in your instructions or fleet_status). It sets the worker's role guidance, skills, harness, model and standing criteria; harness and model given here override it.",
         },
+        sessions,
         start: { type: "boolean", description: "false holds the task until control_task start. Default true." },
       },
       required: ["prompt"],
@@ -104,7 +151,7 @@ export const LEAD_TOOLS = [
   {
     name: "message_worker",
     description: "Send a message to a worker. It is saved, then runs the worker's next turn (resuming its session) as soon as the worker is idle. Say where facts come from (task id and turn).",
-    inputSchema: { type: "object", properties: { task, text: { type: "string" } }, required: ["task", "text"] },
+    inputSchema: { type: "object", properties: { task, text: { type: "string" }, sessions }, required: ["task", "text"] },
   },
   {
     name: "read_worker",
@@ -187,7 +234,7 @@ export const LEAD_TOOLS = [
   { ...ASK_HUMAN, description: "Ask the developer a question and wait for their answer (they answer on the board). You can also just ask in your reply." },
 ];
 
-export const WORKER_TOOLS = [ASK_HUMAN, REMEMBER, REPORT];
+export const WORKER_TOOLS = [ASK_HUMAN, READ_INTENT, READ_SESSION, REMEMBER, REPORT];
 
 export function toolsFor(role: string) {
   return role === "lead" ? LEAD_TOOLS : WORKER_TOOLS;

@@ -107,6 +107,38 @@ policy says. A memory from a session Wisdom did not record is kept and marked so
 remove them; workers can only add memories. A change reaches a worker on its next turn. Workers run with
 Claude Code's and Codex's own memory turned off, so there is one store; the lead keeps its own.
 
+## Intents: what an earlier session was about
+
+When a session of the fleet has been quiet for 5 hours, the daemon writes its **intent**: the goal, the
+outcome, which turns to read, which to skip, and what is still open, each with turn positions. Another
+agent reads that first instead of the whole session.
+
+```text
+Session 771c3f1c (implementer, task t58e76046: Add divide). Intent of its turns up to t4, …
+Goal: Add divide(a, b), which throws on division by zero, with tests. [t1]
+Outcome: Done and tested; not landed. [t1/c2, t4]
+Read:
+- Why it throws a RangeError instead of returning Infinity. [t2]
+Skip:
+- Setup and a failed install. [t3]
+```
+
+- **It costs a model run.** A small model (`intentModel`, Claude Haiku) reads the recording once, through
+  Claude Code on your account, with no tools or hooks. Sessions of Codex and Pi workers are read by it too.
+  The daemon catches up on sessions of the last 14 days when it starts. `fleet config intentAfterHours 0`
+  turns automatic intents off.
+- **Citations are checked, wording is not.** An intent that cites a turn or call that isn't in the
+  recording goes back to the model once, and is not saved if it is still wrong. It stays a summary: open
+  the turns before you rely on it. It names the turns it says nothing about.
+- **New turns make it out of date.** It says so, and the next quiet spell writes it again.
+- **The lead keeps them right.** It can correct one, or have one written now (`write_intent`).
+- **Workers read intents, not sessions.** The fleet's `read_session` tool refuses a session the lead did
+  not give the worker for its task. A worker outside a sandbox could still run `wisdom` itself: it is
+  told not to, not prevented.
+
+`fleet intent` lists them, `fleet intent <task|session>` shows one, and `--write` writes it now. The
+board has an **Intent** tab.
+
 ## Persona: what shapes each agent's decisions
 
 For every seat the fleet records everything its harness reads to decide what to do, at launch and
@@ -227,7 +259,7 @@ Then open the board (`fleet ui`). `fleet help` lists every command.
  fleet CLI -+                          +- seat host (detached) -- PTY ---- lead: claude | codex | pi (interactive)
  web board -+- HTTP -- fleet daemon ---+- seat host (detached) -- pipes -- worker turn: claude -p | codex exec | pi -p
   (you talk |  127.0.0.1    SQLite     |        one per agent            |  hooks / Pi extension --> /internal/hooks
-  to the    |                          |                                 |  MCP bridge --> worker: ask_human, remember, report
+  to the    |                          |                                 |  MCP bridge --> worker: ask_human, read_intent, remember, report
   lead)     |                          |                                 |                 lead:   fleet tools
             |                          +- wisdom CLI (glance/open) <---- Wisdom ledger (.wisdom/, append-only)
 ```
@@ -274,6 +306,7 @@ State lives in `~/.wisdom-fleet/<repo>-<hash>/` (database, worktrees, seat logs)
 | `src/harness/` | One adapter per harness (Claude Code, Codex, Pi) and the Pi extension |
 | `src/lead.ts`, `src/tools.ts` | The lead's instructions and tools; workers' instructions |
 | `src/factory.ts` | Reads and checks `.fleet/factory.yaml`: the lead, the culture and the personas |
+| `src/intents.ts` | Writes, checks and serves the cited summaries of quiet sessions |
 | `src/knowledge.ts` | Reads and edits `.fleet/policies.md` and `.fleet/memory.md`, and checks the turns they cite |
 | `src/persona.ts` | Persona scanning, redaction, snapshots and diffs |
 | `src/hook.ts`, `src/bridge.ts` | What each agent runs: the hook relay and the fleet's MCP tools |

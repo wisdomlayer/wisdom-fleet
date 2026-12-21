@@ -35,6 +35,9 @@ Knowledge (.fleet/policies.md and .fleet/memory.md; every agent reads them)
   fleet policies                  Your standing decisions, with the session turns they came from
   fleet memory                    What workers learned, with who learned it and who asked
   fleet forget "<text>"           Remove one policy or memory (part of its text is enough)
+  fleet intent                    Sessions with an intent: a cited summary, written once a session goes quiet
+  fleet intent <task|session> [--write]
+                                  Show one; --write writes it now (one run of the intentModel)
 
 Lead (you talk only to the lead; it creates tasks, messages workers and answers them.
       Workers run headless, one turn per message, and never talk to each other.)
@@ -324,6 +327,7 @@ export async function main(argv: string[]) {
       all: { type: "boolean" },
       runtime: { type: "string" },
       fresh: { type: "boolean" },
+      write: { type: "boolean" },
       follow: { type: "boolean", short: "f" },
       force: { type: "boolean" },
       check: { type: "string" },
@@ -411,6 +415,13 @@ export async function main(argv: string[]) {
       if (!list.length) return console.log(cmd === "memory" ? "No memories yet. Workers add them as they learn." : "No policies yet. Tell the lead what should always or never happen.");
       for (const e of list) console.log([`- ${e.text}`, ...(e.why ? [`Why: ${e.why}`] : []), ...e.sources].join("\n    "));
       return console.log("\nOpen a source with: wisdom open <turn> --capture <session>");
+    }
+    case "intent": {
+      const ref = positionals[0];
+      if (values.write && !ref) throw new Error("which one? fleet intent <task|session> --write");
+      const at = ref ? `/api/intents/${encodeURIComponent(ref)}` : "/api/intents";
+      const r = await (values.write ? api("POST", at, {}) : api("GET", at));
+      return console.log(r.text);
     }
     case "forget": {
       const r = knowledge.forget(await g.repoRoot(process.cwd()), positionals.join(" "));

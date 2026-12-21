@@ -151,6 +151,12 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     setTimeout(() => onShutdown?.(), 100);
     return { ok: true };
   });
+  route("GET", "/api/intents", () => ({ text: fleet.intents.index() }));
+  route("GET", "/api/intents/([\\w-]+)", async (_q, _s, m) => ({ text: await fleet.intents.read(m[1]) }));
+  route("POST", "/api/intents/([\\w-]+)", async (_q, _s, m) => {
+    await fleet.intents.write(fleet.intents.attempt(m[1]));
+    return { text: await fleet.intents.read(m[1]) };
+  });
   route("GET", "/api/settings", () => fleet.board().settings);
   route("POST", "/api/settings", (_q, _s, _m, b) => {
     // Check the sandbox's network and limits before saving: a bad value would only fail at the next launch.
@@ -158,6 +164,7 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     const next = (k: string) => (k in b ? String(b[k]) : current[k] ?? "");
     try {
       if ("sandboxNetwork" in b) box.networkFrom(next("sandboxNetwork"), next("sandboxAllow"));
+      if ("intentAfterHours" in b && !/^\d*(\.\d+)?$/.test(String(b.intentAfterHours).trim())) throw new Error("intentAfterHours is a number of hours, or 0 to turn intents off");
       box.resourcesFrom((k) => (k in b ? String(b[k]) : "")); // only the limits being changed
     } catch (e) {
       throw Object.assign(e as Error, { status: 400 });
@@ -194,6 +201,7 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     return { ok: true };
   });
   route("POST", "/internal/memory", async (_q, _s, _m, b, seat) => ({ text: await fleet.remember(seat, String(b.fact ?? "")) }));
+  route("POST", "/internal/worker", async (_q, _s, _m, b, seat) => ({ text: await fleet.intents.workerTool(seat, String(b.tool ?? ""), (b.args ?? {}) as Record<string, unknown>) }));
   route("POST", "/internal/lead", async (_q, _s, _m, b, seat) => {
     const a = fleet.db.getAttempt(seat)!;
     if (fleet.db.getTask(a.task_id)?.role !== "lead" || fleet.db.getTask(a.task_id)?.current_attempt !== seat) throw Object.assign(new Error("only the fleet's current lead can use the lead's tools"), { status: 403 });

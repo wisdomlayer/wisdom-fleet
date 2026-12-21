@@ -33,6 +33,7 @@ import * as box from "./sandbox.ts";
 import { onPath } from "./harness/util.ts";
 import type { SeatLaunch } from "./harness/types.ts";
 import { lastTurn } from "./stream.ts";
+import { Intents } from "./intents.ts";
 import * as knowledge from "./knowledge.ts";
 import { loadFactory, personaOf, rosterText, type Factory, type Persona } from "./factory.ts";
 
@@ -73,6 +74,8 @@ export const DEFAULTS: Record<string, string> = {
   sandboxCpus: "", // e.g. 2
   sandboxMemory: "", // e.g. 4g
   sandboxPids: "", // e.g. 512
+  intentAfterHours: "5", // a session quiet this long gets its intent written; 0 turns it off
+  intentModel: "claude-haiku-5-5",
   checkCommand: "",
   setupCommand: "",
 };
@@ -135,6 +138,7 @@ export class Fleet extends EventEmitter {
   readonly paths: RepoPaths;
   readonly repo: string;
   readonly personas: PersonaStore;
+  readonly intents: Intents;
   private url: string;
   private token: string;
   private seats = new Map<string, LiveSeat>();
@@ -151,6 +155,7 @@ export class Fleet extends EventEmitter {
     this.url = o.url;
     this.token = o.token;
     this.personas = new PersonaStore(o.paths.blobs);
+    this.intents = new Intents(this);
   }
 
   setting(key: string): string {
@@ -203,6 +208,8 @@ export class Fleet extends EventEmitter {
     createdBy?: string;
     /** The lead's session and turn that asked for it, see turnOf. */
     instructedBy?: string;
+    /** Earlier sessions the worker may read in full: session or task ids. */
+    sessions?: string[];
   }): Promise<Task> {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("a task needs a prompt");
@@ -225,7 +232,7 @@ export class Fleet extends EventEmitter {
     this.db.insertTask({
       id, title, prompt, criteria: [...new Set(criteria)],
       base_ref: baseRef, base_commit: baseCommit, status: "queued", harness, role: "worker",
-      model: input.model?.trim() || persona?.model || null, persona: persona?.id ?? null, instructed_by: input.instructedBy ?? null, created_by: input.createdBy ?? "developer",
+      model: input.model?.trim() || persona?.model || null, persona: persona?.id ?? null, instructed_by: input.instructedBy ?? null, sessions: this.intents.grants(input.sessions ?? []), created_by: input.createdBy ?? "developer",
     });
     this.log(null, "task.created", { id, title, baseRef, baseCommit, harness, persona: persona?.id, by: input.createdBy ?? "developer" });
     this.changed("task");
@@ -827,6 +834,9 @@ export class Fleet extends EventEmitter {
     this.changed("recover");
     void this.schedule();
     setInterval(() => this.tick(), 500).unref();
+    // Also catches up on sessions that went quiet while the daemon was down.
+    void this.intents.sweep();
+    setInterval(() => void this.intents.sweep(), 60_000).unref();
   }
 
   /** Delivers pending messages: a new turn for an idle headless worker, typed text for the lead. */
