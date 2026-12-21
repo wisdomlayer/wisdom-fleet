@@ -4,7 +4,7 @@
 //   1. Relays Pi's lifecycle events to the fleet daemon in the shape of Claude Code's hooks
 //      (SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop, SessionEnd), so the fleet
 //      treats every harness alike.
-//   2. Registers the fleet's MCP bridge (ask_human and report for a worker, the fleet tools for
+//   2. Registers the fleet's MCP bridge (ask_human, remember and report for a worker, the fleet tools for
 //      the lead), exposed directly to the model and allowed to wait a day for an answer.
 //   3. For a worktree seat, loads Wisdom's own Pi extension as if Pi had started in the main
 //      checkout: Wisdom finds its data folder from the working folder, and a worktree is outside it.

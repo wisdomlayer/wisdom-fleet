@@ -25,6 +25,10 @@ export type Task = {
   harness: HarnessId;
   role: Role;
   model: string | null;
+  /** The factory persona this task's workers take (.fleet/factory.yaml), if any. */
+  persona: string | null;
+  /** The lead's session and turn that created it, e.g. "175e51c4 t14". */
+  instructed_by: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -89,6 +93,7 @@ export type Message = {
   text: string;
   state: MessageState;
   source: MessageSource;
+  instructed_by: string | null;
   created_at: string;
   sent_at: string | null;
 };
@@ -175,6 +180,10 @@ const COLUMNS: [table: string, column: string, definition: string][] = [
   ["attempts", "harness", "text not null default 'claude'"],
   ["messages", "source", "text not null default 'developer'"],
   ["attempts", "sandbox", "text"],
+  ["tasks", "persona", "text"],
+  // The lead's session and turn behind a task or message, for the source of a memory: "175e51c4 t14".
+  ["tasks", "instructed_by", "text"],
+  ["messages", "instructed_by", "text"],
 ];
 
 export function now(): string {
@@ -231,11 +240,11 @@ export class Db {
   private task(r: Row): Task {
     return { ...(r as unknown as Task), criteria: parse<string[]>(r.criteria, []) };
   }
-  insertTask(t: Omit<Task, "created_at" | "updated_at" | "current_attempt">) {
+  insertTask(t: Omit<Task, "created_at" | "updated_at" | "current_attempt" | "persona" | "instructed_by"> & { persona?: string | null; instructed_by?: string | null }) {
     const at = now();
     this.raw
-      .prepare("insert into tasks (id, title, prompt, criteria, base_ref, base_commit, status, harness, role, model, created_by, created_at, updated_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(t.id, t.title, t.prompt, JSON.stringify(t.criteria), t.base_ref, t.base_commit, t.status, t.harness, t.role, t.model, t.created_by, at, at);
+      .prepare("insert into tasks (id, title, prompt, criteria, base_ref, base_commit, status, harness, role, model, persona, instructed_by, created_by, created_at, updated_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(t.id, t.title, t.prompt, JSON.stringify(t.criteria), t.base_ref, t.base_commit, t.status, t.harness, t.role, t.model, t.persona ?? null, t.instructed_by ?? null, t.created_by, at, at);
   }
   getTask(id: string): Task | undefined {
     const r = this.raw.prepare("select * from tasks where id = ?").get(id) as Row | undefined;
@@ -321,9 +330,9 @@ export class Db {
   }
 
   // ---- messages ----
-  insertMessage(attemptId: string, text: string, source: MessageSource = "developer"): Message {
+  insertMessage(attemptId: string, text: string, source: MessageSource = "developer", instructedBy: string | null = null): Message {
     const id = shortId("m");
-    this.raw.prepare("insert into messages (id, attempt_id, text, state, source, created_at) values (?,?,?,?,?,?)").run(id, attemptId, text, "pending", source, now());
+    this.raw.prepare("insert into messages (id, attempt_id, text, state, source, instructed_by, created_at) values (?,?,?,?,?,?,?)").run(id, attemptId, text, "pending", source, instructedBy, now());
     return this.raw.prepare("select * from messages where id = ?").get(id) as Message;
   }
   /** Appends to a fleet notice that has not been typed yet, so notices arriving together become one message. */

@@ -133,6 +133,8 @@ export const codex: HarnessAdapter = {
       "-c", "mcp_servers.fleet.tool_timeout_sec=86400",
       "-c", "mcp_servers.fleet.startup_timeout_sec=30",
     ];
+    // A worker's lessons go to the fleet's memory (the remember tool), which has sources; not to Codex's own.
+    if (plan.role !== "lead") flags.push("-c", "features.memories=false");
     if (plan.model) flags.push("-m", plan.model);
     const headless = !!plan.headless;
     if (boxed) {

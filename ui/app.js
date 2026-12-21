@@ -101,6 +101,7 @@ function renderBoard() {
         else sub = `${a.last_activity || a.state} · ${ago(a.last_event_at)}`;
       }
       const chips = [
+        t.persona ? `<span class="chip good" title="${esc(state.factory?.personas.find((p) => p.id === t.persona)?.summary || "Factory persona")}">${esc(t.persona)}</span>` : "",
         harnessChip(t.harness || "claude"),
         t.created_by === "lead" ? `<span class="chip">by lead</span>` : "",
         a?.sandbox ? `<span class="chip good" title="Runs in a ${esc(a.sandbox)} container: no permission prompts, only its worktree is writable">sandbox</span>` : "",
@@ -248,7 +249,9 @@ function renderDetail(full) {
   const dhead = $(".dhead", el);
   // Keep the lead's start form (harness, model, goal) while the developer is filling it in.
   if (!(isLead(t) && !live && dhead.querySelector("[data-leadform]") && dhead.contains(document.activeElement))) {
+    const open = [...dhead.querySelectorAll("details[open]")].map((d) => d.dataset.known);
     dhead.innerHTML = head;
+    for (const d of dhead.querySelectorAll("details")) d.open = open.includes(d.dataset.known);
     el.querySelectorAll(".ctl button").forEach((b) => b.addEventListener("click", () => control(b.dataset.do)));
   }
   const inbox = $(".inbox", el);
@@ -264,13 +267,19 @@ function renderDetail(full) {
 
 function leadHead(t, a, live) {
   const s = state.settings;
-  const def = s.leadHarness || s.defaultHarness || "claude";
+  const f = state.factory;
+  const def = f?.lead.harness || s.leadHarness || s.defaultHarness || "claude";
+  const roster = !f ? "" : f.error
+    ? `<div class="meta bad">Factory file problem: ${esc(f.error)}</div>`
+    : `<div class="meta">Factory ${esc(f.name)}: ${f.personas.map((p) => `<span class="chip" title="${esc(p.summary)}">${esc(p.id)}${p.max ? ` · max ${p.max}` : ""}</span>`).join("")}</div>`;
   const opts = Object.entries(HARNESS_LABEL).map(([id, label]) => `<option value="${id}" ${id === (a?.harness || def) ? "selected" : ""}>${label}</option>`).join("");
   const meta = a ? `attempt ${a.n} · ${esc(HARNESS_LABEL[a.harness] || a.harness)} · session ${esc(a.session_id.slice(0, 8))} · ${esc(a.state)} · runs in the main checkout, cannot edit files` : "Runs in the main checkout. It can see the fleet, create and stop tasks, read workers' sessions through Wisdom, and answer their questions. It cannot edit files or land work.";
   const form = live
     ? `<button data-do="lead-stop" class="danger">Stop lead</button>`
-    : `<span data-leadform><select data-lead="harness">${opts}</select><input data-lead="model" placeholder="model (optional)" value="${esc(t.model || "")}" size="14"><input data-lead="goal" placeholder="goal (optional)" size="30"><button data-do="lead-start" class="primary">${a ? "Resume lead" : "Deploy lead"}</button>${a ? `<button data-do="lead-fresh">Fresh session</button>` : ""}</span>`;
-  return `<h2>Lead</h2><div class="meta">${meta}</div><div class="ctl">${form}</div>`;
+    : `<span data-leadform><select data-lead="harness">${opts}</select><input data-lead="model" placeholder="model (optional)" value="${esc(t.model || f?.lead.model || "")}" size="14"><input data-lead="goal" placeholder="goal (optional)" size="30"><button data-do="lead-start" class="primary">${a ? "Resume lead" : "Deploy lead"}</button>${a ? `<button data-do="lead-fresh">Fresh session</button>` : ""}</span>`;
+  const known = (label, list) => !list?.length ? "" : `<details class="meta" data-known="${label}"><summary>${list.length} ${label}</summary><ul>${list.map((e) => `<li>${esc(e.text)}${[e.why && `Why: ${e.why}`, ...e.sources].filter(Boolean).map((x) => `<div class="s">${esc(x)}</div>`).join("")}</li>`).join("")}</ul></details>`;
+  const knowledge = known(state.policies?.length === 1 ? "policy" : "policies", state.policies) + known(state.memories?.length === 1 ? "memory" : "memories", state.memories);
+  return `<h2>Lead</h2><div class="meta">${meta}</div>${roster}${knowledge}<div class="ctl">${form}</div>`;
 }
 
 async function sendMessage() {

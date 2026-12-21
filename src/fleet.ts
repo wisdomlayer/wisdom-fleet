@@ -33,6 +33,8 @@ import * as box from "./sandbox.ts";
 import { onPath } from "./harness/util.ts";
 import type { SeatLaunch } from "./harness/types.ts";
 import { lastTurn } from "./stream.ts";
+import * as knowledge from "./knowledge.ts";
+import { loadFactory, personaOf, rosterText, type Factory, type Persona } from "./factory.ts";
 
 export type FleetOptions = {
   db: Db;
@@ -197,22 +199,35 @@ export class Fleet extends EventEmitter {
     start?: boolean;
     harness?: string;
     model?: string;
+    persona?: string;
     createdBy?: string;
+    /** The lead's session and turn that asked for it, see turnOf. */
+    instructedBy?: string;
   }): Promise<Task> {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("a task needs a prompt");
-    const harness = input.harness || this.setting("defaultHarness");
+    // A persona from the factory sets the harness, model and standing criteria, unless the task says otherwise.
+    const factory = this.factory();
+    const personaId = input.persona?.trim() || factory?.defaultPersona;
+    let persona: Persona | undefined;
+    if (personaId) {
+      if (!factory) throw new Error(`there is no factory (.fleet/factory.yaml), so there is no persona "${personaId}": fleet init writes one`);
+      persona = personaOf(factory, personaId);
+      if (!persona) throw new Error(`no persona "${personaId}" in .fleet/factory.yaml (personas: ${factory.personas.map((p) => p.id).join(", ") || "none"})`);
+    }
+    const harness = input.harness || persona?.harness || this.setting("defaultHarness");
     if (!isHarness(harness)) throw new Error(`unknown harness "${harness}": use claude, codex or pi`);
     const baseRef = input.base ?? (await g.currentBranch(this.repo));
     const baseCommit = await g.resolveCommit(this.repo, baseRef);
     const id = shortId("t");
     const title = (input.title ?? prompt.split("\n")[0]).slice(0, 80);
+    const criteria = [...(input.criteria ?? []), ...(persona?.criteria ?? [])].map((c) => c.trim()).filter(Boolean);
     this.db.insertTask({
-      id, title, prompt, criteria: (input.criteria ?? []).map((c) => c.trim()).filter(Boolean),
+      id, title, prompt, criteria: [...new Set(criteria)],
       base_ref: baseRef, base_commit: baseCommit, status: "queued", harness, role: "worker",
-      model: input.model?.trim() || null, created_by: input.createdBy ?? "developer",
+      model: input.model?.trim() || persona?.model || null, persona: persona?.id ?? null, instructed_by: input.instructedBy ?? null, created_by: input.createdBy ?? "developer",
     });
-    this.log(null, "task.created", { id, title, baseRef, baseCommit, harness, by: input.createdBy ?? "developer" });
+    this.log(null, "task.created", { id, title, baseRef, baseCommit, harness, persona: persona?.id, by: input.createdBy ?? "developer" });
     this.changed("task");
     if (input.start === false) this.db.updateTask(id, { status: "active" }); // held: not picked up by the scheduler
     else void this.schedule();
@@ -228,7 +243,7 @@ export class Fleet extends EventEmitter {
         const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
         const live = this.db.liveWorkerAttempts().length;
         if (live >= max) break;
-        const next = this.db.listTasks().find((t) => t.status === "queued" && t.role === "worker");
+        const next = this.db.listTasks().find((t) => t.status === "queued" && t.role === "worker" && !this.personaFull(t));
         if (!next) break;
         this.db.updateTask(next.id, { status: "active" });
         try {
@@ -248,7 +263,42 @@ export class Fleet extends EventEmitter {
     if (task.status !== "queued") return null;
     const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
     const live = this.db.liveWorkerAttempts().length;
-    return live >= max ? `waiting for a free slot (${live} of ${max} running)` : "starting";
+    if (live >= max) return `waiting for a free slot (${live} of ${max} running)`;
+    const full = this.personaFull(task);
+    return full ? `waiting: ${full}` : "starting";
+  }
+
+  /** The repo's factory (.fleet/factory.yaml), read fresh each time; null when there is none. Throws when it is broken. */
+  factory(): Factory | null {
+    return loadFactory(this.repo);
+  }
+
+  /** The factory as the board shows it: the roster, or what is wrong with the file. */
+  private factoryView() {
+    try {
+      const f = this.factory();
+      return f && {
+        name: f.name, error: null, defaultPersona: f.defaultPersona ?? null,
+        lead: { harness: f.lead.harness ?? null, model: f.lead.model ?? null },
+        personas: f.personas.map((p) => ({ id: p.id, summary: p.summary, harness: p.harness ?? null, model: p.model ?? null, max: p.max ?? null, skills: p.skills.map((s) => path.basename(s)) })),
+      };
+    } catch (e) {
+      return { name: null, error: (e as Error).message, defaultPersona: null, lead: { harness: null, model: null }, personas: [] };
+    }
+  }
+
+  /** Why a task's persona has no free place (its `max` is reached), or null. */
+  private personaFull(task: Task): string | null {
+    if (!task.persona) return null;
+    let persona: Persona | undefined;
+    try {
+      persona = personaOf(this.factory(), task.persona);
+    } catch {
+      return null; // a broken factory is reported where it is used, not here
+    }
+    if (!persona?.max) return null;
+    const running = this.db.liveWorkerAttempts().filter((a) => this.db.getTask(a.task_id)?.persona === task.persona).length;
+    return running >= persona.max ? `${running} of ${persona.max} ${task.persona} workers running` : null;
   }
 
   // --------------------------------------------------------------- attempts
@@ -352,7 +402,10 @@ export class Fleet extends EventEmitter {
     const agentDir = path.join(seatDir, "agent");
     fs.mkdirSync(agentDir, { recursive: true });
     const notes = box.seedHome(a.harness, hostHome, this.setting("sandboxShareLogins") === "on");
+    const persona = personaOf(this.factory(), task.persona);
+    if (persona?.skills.length) notes.push(`skills for ${persona.id}: ${box.installSkills(hostHome, persona.skills).join(", ")}`);
     const image = this.setting("sandboxImage");
+    if (!(await box.imageExists(rt, image)) && !(await box.runtimeVersion(rt))) throw new Error(`${rt} is not running: start it, then resume or retry this task`);
     if (!(await box.imageExists(rt, image))) throw new Error(`the sandbox image ${image} is not built yet: run fleet sandbox build`);
     const network = box.networkFrom(this.setting("sandboxNetwork"), this.setting("sandboxAllow"));
     const resources = box.resourcesFrom((k) => this.setting(k));
@@ -446,7 +499,7 @@ export class Fleet extends EventEmitter {
       fs.mkdirSync(seatDir, { recursive: true });
       const stream = this.streamFile(attemptId);
       const before = tailOf(stream, 64 * 1024 * 1024);
-      const prompt = pending.map((m) => (m.source === "lead" ? `[lead] ${m.text}` : m.source === "fleet" ? `[fleet] ${m.text}` : m.text)).join("\n\n");
+      const prompt = pending.map((m) => (m.source === "lead" ? `[lead] ${m.text}` : m.source === "fleet" ? `[fleet] ${m.text}` : m.text)).join("\n\n") + this.knowledgeUpdate(attempt, seatDir);
       // Claude Code takes --session-id once and --resume after: its first event names the session in the stream.
       const resume = attempt.harness === "claude" ? before.includes(`"session_id":"${attempt.session_id}"`) : true;
       const plan = this.seatPlan(attempt, task, { resume, firstPrompt: null, headless: true, prompt });
@@ -552,7 +605,68 @@ export class Fleet extends EventEmitter {
   }
 
   private instructionsFor(task: Task, attempt: Attempt): string {
-    return task.role === "lead" ? leadInstructions(this) : workerInstructions(task, attempt, this.leadIsLive());
+    const factory = this.factory();
+    const known = knowledge.knowledgeText(this.repo);
+    if (task.role === "lead") {
+      const extra = factory
+        ? [factory.culture && `The team's culture (every agent reads it):\n${factory.culture}`, factory.lead.guidance, rosterText(factory)]
+        : [];
+      return [leadInstructions(this), ...extra, known].filter(Boolean).join("\n\n");
+    }
+    const parts = [workerInstructions(task, attempt, this.leadIsLive())];
+    if (factory?.culture) parts.push(`The team's culture:\n${factory.culture}`);
+    if (task.persona) {
+      const p = personaOf(factory, task.persona);
+      if (!p) throw new Error(`this task's persona "${task.persona}" is no longer in .fleet/factory.yaml`);
+      parts.push(`Your role: ${p.id}. ${p.summary}.${p.guidance ? `\n${p.guidance}` : ""}`);
+      if (p.skills.length) {
+        parts.push(
+          attempt.sandbox
+            ? `Skills for your role are installed for you: ${p.skills.map((s) => path.basename(s)).join(", ")}.`
+            : `Skills for your role: read the SKILL.md in each folder when it applies.\n${p.skills.map((s) => `- ${s}`).join("\n")}`,
+        );
+      }
+    }
+    if (known) parts.push(known);
+    return parts.join("\n\n");
+  }
+
+  /**
+   * A resumed Codex session keeps the instructions it started with, so policies and memories that
+   * changed since its last turn go into its prompt. Claude Code and Pi read their instructions anew each turn.
+   */
+  private knowledgeUpdate(attempt: Attempt, seatDir: string): string {
+    if (attempt.harness !== "codex") return "";
+    const file = path.join(seatDir, "knowledge.txt");
+    const known = knowledge.knowledgeText(this.repo);
+    const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    fs.writeFileSync(file, known);
+    if (before === null || before === known) return "";
+    return `\n\n[fleet] The policies and memory changed. These replace the ones in your instructions:\n${known || "(none now)"}`;
+  }
+
+  /** Where an agent is now, as a source names it: "175e51c4 t14", its session and the turn it is in. */
+  async turnOf(attemptId: string): Promise<string> {
+    const a = this.db.getAttempt(attemptId);
+    if (!a) return "unknown session";
+    const turns = await knowledge.recordedTurns(this.repo, a.session_id).catch(() => null);
+    const id = knowledge.shortSession(a.session_id);
+    return turns ? `${id} t${turns.at(-1)!.n}` : `${id} (not recorded in Wisdom)`;
+  }
+
+  /** A worker's remember tool. The fleet writes the source: the worker's turn, and the lead's turn behind its instructions. */
+  async remember(attemptId: string, fact: string): Promise<string> {
+    const a = this.db.getAttempt(attemptId)!;
+    const task = this.db.getTask(a.task_id)!;
+    if (task.role === "lead") throw new Error("the lead saves policies (save_policy); workers save memories");
+    const told = this.db.messagesFor(attemptId).filter((m) => m.source === "lead" && m.state !== "pending" && m.state !== "cancelled" && m.instructed_by).at(-1);
+    const by = told?.instructed_by ?? task.instructed_by;
+    const learned = `${await this.turnOf(attemptId)} (${task.persona ?? a.harness}, task ${task.id})`;
+    const m = knowledge.addMemory(this.repo, { text: fact, learned, instructedBy: by ? `lead ${by}` : "not recorded" });
+    if (!m.added) return "The fleet already remembers that.";
+    this.log(attemptId, "memory.added", { text: m.text, learned, instructedBy: by });
+    this.changed("memory");
+    return `Remembered: ${m.text}`;
   }
 
   /** Starts an interactive seat: the lead's terminal. (Workers run headless turns: runTurn.) */
@@ -979,7 +1093,9 @@ export class Fleet extends EventEmitter {
    * otherwise the lead's session continues where it stopped. `goal` is typed as its first message.
    */
   async startLead(opts: { harness?: string; model?: string; goal?: string; fresh?: boolean } = {}): Promise<Attempt> {
-    const harness = opts.harness || this.setting("leadHarness") || this.setting("defaultHarness");
+    const lead = this.factory()?.lead;
+    if (opts.model === undefined && lead?.model) opts = { ...opts, model: lead.model };
+    const harness = opts.harness || lead?.harness || this.setting("leadHarness") || this.setting("defaultHarness");
     if (!isHarness(harness)) throw new Error(`unknown harness "${harness}"`);
     let task = this.leadTask();
     const cur = this.leadAttempt();
@@ -1022,6 +1138,12 @@ export class Fleet extends EventEmitter {
   // ----------------------------------------------------------------- persona
 
   private sourcesFor(attempt: Attempt) {
+    const all = this.harnessSources(attempt);
+    // Workers run with their harness's own memory off (the fleet's memory is in their instructions).
+    return this.db.getTask(attempt.task_id)?.role === "lead" ? all : all.filter((s) => s.kind !== "memory" || s.text !== undefined);
+  }
+
+  private harnessSources(attempt: Attempt) {
     if (box.runtimeFrom(attempt.sandbox ?? "")) {
       // A sandboxed harness reads its private home, not the developer's.
       const hostHome = path.join(this.paths.seats, attempt.id, "home");
@@ -1093,11 +1215,11 @@ export class Fleet extends EventEmitter {
 
   // --------------------------------------------------------------- controls
 
-  sendMessage(taskOrAttempt: string, text: string, source: MessageSource = "developer") {
+  sendMessage(taskOrAttempt: string, text: string, source: MessageSource = "developer", instructedBy: string | null = null) {
     const a = this.resolveAttempt(taskOrAttempt);
     if (!text.trim()) throw new Error("empty message");
     if (source === "developer" && this.isHeadless(a)) throw Object.assign(new Error("workers take messages only from the lead: tell the lead (fleet ask …)"), { status: 403 });
-    const m = this.db.insertMessage(a.id, text, source);
+    const m = this.db.insertMessage(a.id, text, source, instructedBy);
     this.log(a.id, "message.saved", { id: m.id, source });
     this.changed("message");
     if (a.state === "exited") void this.resume(a.id);
@@ -1268,7 +1390,7 @@ export class Fleet extends EventEmitter {
     const tasks = all.filter((t) => t.role !== "lead").map((t) => this.taskView(t));
     const leadTask = all.find((t) => t.role === "lead");
     const { internalToken: _secret, ...stored } = this.db.settings();
-    return { repo: this.repo, settings: { ...DEFAULTS, ...stored }, lead: leadTask ? this.taskView(leadTask) : null, tasks, candidates: this.db.listCandidates() };
+    return { repo: this.repo, settings: { ...DEFAULTS, ...stored }, factory: this.factoryView(), policies: knowledge.policies(this.repo), memories: knowledge.memories(this.repo), lead: leadTask ? this.taskView(leadTask) : null, tasks, candidates: this.db.listCandidates() };
   }
 
   /** The seat folder (terminal log and composed config) of an attempt. */

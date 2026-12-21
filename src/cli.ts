@@ -13,6 +13,8 @@ import { DEFAULTS } from "./fleet.ts";
 import { ADAPTERS, isHarness } from "./harness/index.ts";
 import * as box from "./sandbox.ts";
 import { fleetHome } from "./paths.ts";
+import * as knowledge from "./knowledge.ts";
+import { FACTORY_FILE, loadFactory, STARTER, STARTER_CULTURE, STARTER_IMPLEMENTER } from "./factory.ts";
 
 const DEFAULT_PORT = Number(process.env.FLEET_PORT ?? 7480);
 
@@ -24,6 +26,15 @@ Start
   fleet ui                        Open the board in your browser
   fleet doctor                    Check git, each harness, Wisdom, node-pty and folder trust
   fleet daemon run|stop|status    Run in the foreground, stop, or show the daemon
+
+Factory (.fleet/factory.yaml: the lead, and the personas its workers take)
+  fleet init                      Write a starter factory; never overwrites a file
+  fleet factory                   Check the factory and show its lead and personas
+
+Knowledge (.fleet/policies.md and .fleet/memory.md; every agent reads them)
+  fleet policies                  Your standing decisions, with the session turns they came from
+  fleet memory                    What workers learned, with who learned it and who asked
+  fleet forget "<text>"           Remove one policy or memory (part of its text is enough)
 
 Lead (you talk only to the lead; it creates tasks, messages workers and answers them.
       Workers run headless, one turn per message, and never talk to each other.)
@@ -133,7 +144,7 @@ function printBoard(state: any) {
     console.log(`\n${label}`);
     for (const t of tasks) {
       const a = t.attempt;
-      const bits = [t.id, `${t.title}${t.harness && t.harness !== "claude" ? ` (${t.harness})` : ""}`];
+      const bits = [t.id, `${t.persona ? `[${t.persona}] ` : ""}${t.title}${t.harness && t.harness !== "claude" ? ` (${t.harness})` : ""}`];
       if (a) bits.push(`[${a.state}${a.connected || a.headless ? "" : a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]`, a.branch, a.last_activity ?? "", ago(a.last_event_at));
       if (t.queuedReason) bits.push(t.queuedReason);
       console.log("  " + bits.filter(Boolean).join("  ·  "));
@@ -366,6 +377,45 @@ export async function main(argv: string[]) {
     }
     case "doctor":
       return doctor();
+    case "init": {
+      const repo = await g.repoRoot(process.cwd());
+      if (fs.existsSync(path.join(repo, FACTORY_FILE))) throw new Error(`${FACTORY_FILE} already exists; edit it, then check it with: fleet factory`);
+      for (const [rel, body] of [["factory.yaml", STARTER], ["culture.md", STARTER_CULTURE], ["personas/implementer.md", STARTER_IMPLEMENTER]]) {
+        const file = path.join(repo, ".fleet", rel);
+        if (fs.existsSync(file)) {
+          console.log(`kept   .fleet/${rel}`);
+          continue;
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, body, { flag: "wx" });
+        console.log(`wrote  .fleet/${rel}`);
+      }
+      return console.log("Edit the personas, check them with: fleet factory\nThen deploy the lead: fleet lead start (a lead that is already running sees new personas in fleet_status)");
+    }
+    case "factory": {
+      const f = loadFactory(await g.repoRoot(process.cwd()));
+      if (!f) return console.log(`No ${FACTORY_FILE} here. Write a starter: fleet init`);
+      if (values.json) return out(f);
+      console.log(`Factory ${f.name}: valid\nLead: ${f.lead.harness ?? "default harness"}${f.lead.model ? ` (${f.lead.model})` : ""}${f.lead.guidance ? ", with its own guidance" : ""}\nCulture: ${f.cultureFile ? path.basename(f.cultureFile) : f.culture ? "inline" : "none"}\n`);
+      for (const p of f.personas) {
+        console.log(`${p.id}${p.id === f.defaultPersona ? " (default)" : ""}: ${p.summary}`);
+        console.log(`    ${[p.harness ?? "default harness", p.model, p.max && `at most ${p.max} at once`, p.skills.length && `skills: ${p.skills.map((s) => path.basename(s)).join(", ")}`, p.criteria.length && `${p.criteria.length} standing criteria`].filter(Boolean).join(" · ")}`);
+      }
+      return;
+    }
+    case "policies":
+    case "memory": {
+      const repo = await g.repoRoot(process.cwd());
+      const list = cmd === "memory" ? knowledge.memories(repo) : knowledge.policies(repo);
+      if (values.json) return out(list);
+      if (!list.length) return console.log(cmd === "memory" ? "No memories yet. Workers add them as they learn." : "No policies yet. Tell the lead what should always or never happen.");
+      for (const e of list) console.log([`- ${e.text}`, ...(e.why ? [`Why: ${e.why}`] : []), ...e.sources].join("\n    "));
+      return console.log("\nOpen a source with: wisdom open <turn> --capture <session>");
+    }
+    case "forget": {
+      const r = knowledge.forget(await g.repoRoot(process.cwd()), positionals.join(" "));
+      return console.log(`Removed the ${r.kind}: ${r.entry.text}${r.entry.sources.length ? `\n    ${r.entry.sources.join("\n    ")}` : ""}`);
+    }
     case "add":
       throw new Error(`tasks are created by the lead now. Ask it: fleet ask "${positionals.join(" ") || "<what to do>"}"`);
     case "ask":

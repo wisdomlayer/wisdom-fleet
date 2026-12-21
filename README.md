@@ -33,8 +33,79 @@ in print mode, resuming the worker's session, with every waiting message as the 
 harness's JSON events are saved to the attempt's `stream.ndjson` and shown on the board's **Output**
 tab (`fleet output <task>`). When the process exits the turn is over: the message is confirmed if the
 harness finished its turn, and the lead hears if it failed or ended without a report. The fleet's
-hooks, `ask_human` and `report` work exactly as before. You still control every worker directly: stop,
+hooks, `ask_human`, `remember` and `report` work exactly as before. You still control every worker directly: stop,
 resume, retry, verify, land, remove; only the conversation goes through the lead.
+
+## Factory: personas for the workers
+
+`fleet init` writes a starter `.fleet/factory.yaml`. It describes the lead and the **personas** its
+workers can take. The lead gets the roster in its instructions and gives each task a persona; the
+worker has that role from its first turn.
+
+```yaml
+version: 1
+name: web-shop
+culture: culture.md              # every agent reads it, the lead included (a file, or the text itself)
+lead:
+  harness: claude
+  instructions: Give each change to a reviewer before you prepare a landing.
+default_persona: implementer     # for a task the lead gives no persona
+personas:
+  implementer:
+    summary: Implements one coherent change, with tests   # required: the lead picks by it
+    harness: claude              # claude, codex or pi
+    model: claude-sonnet-5-5
+    guidance: personas/implementer.md      # a file or a list; `instructions:` adds text inline
+    skills: [skills/house-style]           # folders with a SKILL.md
+    criteria: [The project's tests pass after the last edit]   # added to every task it gets
+    max: 2                       # at most this many at once, within maxParallel
+  reviewer:
+    summary: Reviews another task's diff; changes nothing
+    instructions: You review. Do not edit files.
+```
+
+Paths are relative to `.fleet/` and must stay inside the repository. `fleet factory` checks the file and
+names the field that is wrong; a broken factory stops new tasks rather than being ignored. Edits apply
+to the next task, turn or lead start. The harness and model named in a task, or in `fleet lead start`,
+win over the factory's, which win over the settings.
+
+- In a sandbox, a persona's skills are installed in the worker's private home, where its harness finds
+  them. Without one, the worker is told where the skill folders are.
+- A persona is guidance, not a permission: "changes nothing" is an instruction, not enforced.
+- A persona is a role for a task, not a long-lived seat, and workers with different personas still talk
+  only to the lead.
+
+## Policies and memory, with sources
+
+Two files hold what should outlast a session. Every agent gets both, and you can edit them by hand.
+
+**`.fleet/policies.md`** holds your standing decisions. When you tell the lead something that should last
+("always", "never", "from now on"), or give the same answer twice, it saves a policy, tells you in one
+line, and follows it instead of asking again. If you change your mind, it rewrites the policy and keeps
+the earlier source.
+
+```markdown
+- Don't add a dependency. Ask first.
+  Why: keep the install small.
+  From: 175e51c4 t12, t13, t17 (2026-12-21)
+```
+
+**`.fleet/memory.md`** holds what workers found out about the project (the `remember` tool). The fleet
+writes the source, not the worker: who learned it, and which turn of the lead asked for that work.
+
+```markdown
+- The tests need TZ=UTC or the date checks fail.
+  Learned: 7e1f2a3b t2 (tester, task t4a98a002)
+  Instructed by: lead 175e51c4 t14
+```
+
+A source is a Wisdom session and its turns: `wisdom open t12 --capture 175e51c4`. A policy is refused when
+a turn it cites is not in the recording. The fleet checks that the turns exist, not that they say what the
+policy says. A memory from a session Wisdom did not record is kept and marked so.
+
+`fleet policies` and `fleet memory` list them; `fleet forget "<text>"` removes one. The lead can also
+remove them; workers can only add memories. A change reaches a worker on its next turn. Workers run with
+Claude Code's and Codex's own memory turned off, so there is one store; the lead keeps its own.
 
 ## Persona: what shapes each agent's decisions
 
@@ -156,7 +227,7 @@ Then open the board (`fleet ui`). `fleet help` lists every command.
  fleet CLI -+                          +- seat host (detached) -- PTY ---- lead: claude | codex | pi (interactive)
  web board -+- HTTP -- fleet daemon ---+- seat host (detached) -- pipes -- worker turn: claude -p | codex exec | pi -p
   (you talk |  127.0.0.1    SQLite     |        one per agent            |  hooks / Pi extension --> /internal/hooks
-  to the    |                          |                                 |  MCP bridge --> worker: ask_human, report
+  to the    |                          |                                 |  MCP bridge --> worker: ask_human, remember, report
   lead)     |                          |                                 |                 lead:   fleet tools
             |                          +- wisdom CLI (glance/open) <---- Wisdom ledger (.wisdom/, append-only)
 ```
@@ -202,6 +273,8 @@ State lives in `~/.wisdom-fleet/<repo>-<hash>/` (database, worktrees, seat logs)
 | `src/sandbox.ts`, `src/egress-proxy.ts` | Containers, mounts, network modes, limits, and the allowlist proxy |
 | `src/harness/` | One adapter per harness (Claude Code, Codex, Pi) and the Pi extension |
 | `src/lead.ts`, `src/tools.ts` | The lead's instructions and tools; workers' instructions |
+| `src/factory.ts` | Reads and checks `.fleet/factory.yaml`: the lead, the culture and the personas |
+| `src/knowledge.ts` | Reads and edits `.fleet/policies.md` and `.fleet/memory.md`, and checks the turns they cite |
 | `src/persona.ts` | Persona scanning, redaction, snapshots and diffs |
 | `src/hook.ts`, `src/bridge.ts` | What each agent runs: the hook relay and the fleet's MCP tools |
 | `src/wisdom.ts`, `src/checks.ts` | Reading Wisdom's ledger and the evidence checks |

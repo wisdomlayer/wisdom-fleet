@@ -51,8 +51,9 @@ export type FileStatus = { path: string; status: string };
 
 /** Tracked changes and untracked files (not ignored ones). */
 export async function statusEntries(dir: string): Promise<FileStatus[]> {
-  const r = await out(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).catch(() => "");
-  const items = r.split("\0").filter(Boolean);
+  // Not out(): trimming would eat the leading space of " M path" and shift the first path by one.
+  const r = await git(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { allowFail: true });
+  const items = (r.code === 0 ? r.stdout : "").split("\0").filter(Boolean);
   const res: FileStatus[] = [];
   for (let i = 0; i < items.length; i++) {
     const s = items[i];

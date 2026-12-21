@@ -193,6 +193,7 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     fleet.onReport(seat, (b.report ?? {}) as WorkerReport);
     return { ok: true };
   });
+  route("POST", "/internal/memory", async (_q, _s, _m, b, seat) => ({ text: await fleet.remember(seat, String(b.fact ?? "")) }));
   route("POST", "/internal/lead", async (_q, _s, _m, b, seat) => {
     const a = fleet.db.getAttempt(seat)!;
     if (fleet.db.getTask(a.task_id)?.role !== "lead" || fleet.db.getTask(a.task_id)?.current_attempt !== seat) throw Object.assign(new Error("only the fleet's current lead can use the lead's tools"), { status: 403 });

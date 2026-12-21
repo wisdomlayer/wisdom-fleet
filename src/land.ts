@@ -6,6 +6,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { shortId, type Candidate } from "./db.ts";
+import { MEMORY_FILE, POLICIES_FILE } from "./knowledge.ts";
 import type { Fleet } from "./fleet.ts";
 import * as g from "./git.ts";
 import { containerName, forgetLogins, removeContainer, runtimeFrom } from "./sandbox.ts";
@@ -144,7 +145,8 @@ export async function approveCandidate(fleet: Fleet, id: string, opts: { allowUn
   }
   const checkedOut = await g.worktreeForBranch(fleet.repo, c.target);
   if (checkedOut) {
-    const dirty = (await g.statusEntries(checkedOut)).filter((s) => s.status !== "??");
+    // The fleet itself adds to the policies and the memory; a landing that changes them too is refused by git below.
+    const dirty = (await g.statusEntries(checkedOut)).filter((s) => s.status !== "??" && s.path !== POLICIES_FILE && s.path !== MEMORY_FILE);
     if (dirty.length) throw new Error(`${checkedOut} has uncommitted changes (${dirty.map((d) => d.path).slice(0, 5).join(", ")}); commit or stash them first`);
     await g.git(checkedOut, ["merge", "--ff-only", c.commit]);
   } else {

@@ -14,7 +14,10 @@
 import type { Fleet } from "./fleet.ts";
 import type { Interaction, Task } from "./db.ts";
 import { HARNESSES } from "./db.ts";
+import { rosterText } from "./factory.ts";
+import { LEAD_TOOLS } from "./tools.ts";
 import { buildCandidate } from "./land.ts";
+import { cite, forget, knowledgeText, recordedTurns, savePolicy } from "./knowledge.ts";
 import { runWisdom } from "./wisdom.ts";
 import { summarizePersona, type PersonaItem } from "./persona.ts";
 
@@ -35,7 +38,7 @@ export function workerInstructions(task: Task, attempt: { worktree: string; bran
     hasLead
       ? `You run headless: nobody watches your output or can answer a prompt in your terminal. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers, or asks the developer for you. Messages that start with [lead] come from the lead, who works for the developer; [fleet] messages come from the fleet.`
       : `You run headless: nobody watches your output. When you are blocked on a decision, call the fleet tool ask_human and wait: the fleet's lead answers it when it runs. Other workers keep running meanwhile.`,
-    `Before you finish, run the project's tests or checks AFTER your last edit. Then call the fleet tool report: list every acceptance criterion with an honest status (done, partial, not_done), cite files, and list the check commands you ran. The fleet compares your report with the recorded evidence.`,
+    `Before you finish, run the project's tests or checks AFTER your last edit. Then call the fleet tool report: list every acceptance criterion with an honest status (done, partial, not_done), cite files, and list the check commands you ran. If you had to find something out that a later worker would otherwise have to find out again (how a command must be run, a misleading error, a trap), save it with the fleet tool remember before you report: other workers never see your report. The fleet compares your report with the recorded evidence.`,
   ].join("\n");
 }
 
@@ -52,6 +55,8 @@ export function leadInstructions(fleet: Fleet): string {
       ? `The developer lets you decide workers' permission requests yourself (answer_worker with allow): allow only what the task needs, and deny anything destructive or outside the task.`
       : `Permission requests (a worker wants to run or change something that needs approval) are the developer's decision. Ask them here, then pass on exactly what they decide with answer_worker (allow true or false). Never decide one yourself.`,
     `Stop a worker that is going the wrong way (control_task stop) and retry it with clearer instructions when needed. Use worker_persona when a worker behaves unexpectedly: it shows the instructions, memory and skills that worker loaded.`,
+    `The developer's standing decisions are policies (.fleet/policies.md). Follow them instead of asking again. When the developer decides something that should last ("always", "never", "from now on"), or gives the same answer a second time, save it with save_policy: cite every turn of your session where it was discussed (my_turns lists them), and tell the developer in one line. When they change their mind, save the new rule with replaces. A one-time decision is not a policy.`,
+    `Workers save what they learn about the project as memories (.fleet/memory.md). Remove one that is wrong with forget.`,
     `Landing is the developer's decision. When work is ready, call prepare_landing: the fleet combines the chosen tasks and checks the combined commit. Then tell the developer the candidate id and the result; they approve it.`,
     `Harnesses available: ${HARNESSES.join(", ")}. Keep your reports to the developer short: what is done, what is verified, what is open, what needs them.`,
   ].join("\n");
@@ -74,12 +79,20 @@ function describeInteraction(i: Interaction): string {
 function statusText(fleet: Fleet): string {
   const b = fleet.board();
   const lines: string[] = [];
+  try {
+    const f = fleet.factory();
+    if (f) lines.push(rosterText(f), "");
+  } catch (e) {
+    lines.push(`The factory (.fleet/factory.yaml) is broken: ${(e as Error).message}. Tell the developer.`, "");
+  }
+  const known = knowledgeText(fleet.repo);
+  if (known) lines.push(known, "");
   const tasks = b.tasks.filter((t) => t.status !== "archived");
   if (!tasks.length) lines.push("No worker tasks yet.");
   for (const t of tasks) {
     const a = t.attempt;
     lines.push(
-      `${t.id} · ${t.title} · ${t.harness}${t.model ? ` (${t.model})` : ""} · ${t.group}${a ? ` · attempt ${a.n} ${a.state}${a.last_activity ? ` · ${a.last_activity}` : ""}` : ""}${t.queuedReason ? ` · ${t.queuedReason}` : ""}`,
+      `${t.id} · ${t.title}${t.persona ? ` · ${t.persona}` : ""} · ${t.harness}${t.model ? ` (${t.model})` : ""} · ${t.group}${a ? ` · attempt ${a.n} ${a.state}${a.last_activity ? ` · ${a.last_activity}` : ""}` : ""}${t.queuedReason ? ` · ${t.queuedReason}` : ""}`,
     );
     for (const i of t.open) lines.push(`    open ${describeInteraction(i)}`);
     const rep = t.report?.report as { summary?: string } | undefined;
@@ -134,6 +147,16 @@ export function personaText(fleet: Fleet, taskId: string): string {
 
 /** Carries out one of the lead's tool calls. `leadAttempt` is the authenticated caller. */
 export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, args: Record<string, unknown>): Promise<string> {
+  // A misnamed or mistyped field must come back to the lead: dropped silently, it would lose, say, a task's criteria.
+  const schema = LEAD_TOOLS.find((t) => t.name === tool)?.inputSchema as { properties?: Record<string, { type?: string }>; required?: string[] } | undefined;
+  if (schema) {
+    const props = schema.properties ?? {};
+    const unknown = Object.keys(args).filter((k) => !(k in props));
+    if (unknown.length) throw new Error(`${tool}: unknown field ${unknown.join(", ")} (fields: ${Object.keys(props).join(", ") || "none"})`);
+    const missing = (schema.required ?? []).filter((k) => args[k] === undefined);
+    if (missing.length) throw new Error(`${tool}: missing ${missing.join(", ")}`);
+    for (const [k, v] of Object.entries(args)) if (props[k].type === "array" && !Array.isArray(v)) throw new Error(`${tool}: ${k} must be a list`);
+  }
   const s = (k: string) => (typeof args[k] === "string" ? (args[k] as string) : "");
   const workerTask = (id: string) => {
     const t = fleet.getTask(id);
@@ -150,10 +173,12 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
         criteria: Array.isArray(args.criteria) ? (args.criteria as unknown[]).map(String) : [],
         harness: s("harness") || undefined,
         model: s("model") || undefined,
+        persona: s("persona") || undefined,
         start: args.start !== false,
         createdBy: "lead",
+        instructedBy: await fleet.turnOf(leadAttempt),
       });
-      return `Created ${t.id} (${t.title}) on ${t.harness}${args.start === false ? ", held" : `; ${fleet.queuedReason(t) ?? "starting"}`}.`;
+      return `Created ${t.id} (${t.title})${t.persona ? ` as ${t.persona}` : ""} on ${t.harness}${args.start === false ? ", held" : `; ${fleet.queuedReason(t) ?? "starting"}`}.`;
     }
     case "control_task": {
       const t = workerTask(s("task"));
@@ -172,8 +197,8 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
     }
     case "message_worker": {
       const t = workerTask(s("task"));
-      const m = fleet.sendMessage(t.id, s("text"), "lead");
-      return `Saved message ${m.id} for ${t.id}; it is typed when the worker is ready.`;
+      const m = fleet.sendMessage(t.id, s("text"), "lead", await fleet.turnOf(leadAttempt));
+      return `Saved message ${m.id} for ${t.id}; it runs as the worker's next turn.`;
     }
     case "read_worker": {
       const t = workerTask(s("task"));
@@ -219,6 +244,27 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
     }
     case "worker_persona":
       return personaText(fleet, workerTask(s("task")).id);
+    case "my_turns": {
+      const turns = await recordedTurns(fleet.repo, fleet.db.getAttempt(leadAttempt)!.session_id);
+      if (!turns) return "Wisdom has no recording of your session.";
+      return clip(turns.map((t) => `t${t.n}: ${t.input.replace(/\s+/g, " ").slice(0, 200)}`).join("\n"));
+    }
+    case "save_policy": {
+      const session = fleet.db.getAttempt(leadAttempt)!.session_id;
+      const source = cite(session, (args.turns as unknown[]).map(String), await recordedTurns(fleet.repo, session));
+      const p = savePolicy(fleet.repo, { rule: s("rule"), why: s("why"), replaces: s("replaces"), source });
+      fleet.log(leadAttempt, "policy.saved", { ...p, source });
+      fleet.emit("change", "policy");
+      return `Saved in .fleet/policies.md: ${p.text} (from ${source}).${p.replaced && p.replaced !== p.text ? ` It replaces: ${p.replaced}` : ""} Workers read it from their next turn. Tell the developer in one line.`;
+    }
+    case "forget": {
+      const kind = s("kind");
+      if (kind !== "policy" && kind !== "memory") throw new Error("kind is policy or memory");
+      const r = forget(fleet.repo, s("text"), kind);
+      fleet.log(leadAttempt, `${kind}.removed`, { text: r.entry.text, sources: r.entry.sources });
+      fleet.emit("change", kind);
+      return `Removed the ${kind}: ${r.entry.text}`;
+    }
     default:
       throw new Error(`unknown lead tool ${tool}`);
   }

@@ -1,6 +1,6 @@
 // The fleet's MCP tools, by role. Kept free of other imports: the MCP bridge loads it in every seat.
 //
-// A worker gets two tools: ask_human and report. The lead gets the tools to run the fleet:
+// A worker gets three tools: ask_human, remember and report. The lead gets the tools to run the fleet:
 // it is the only agent that can start, stop or message workers, so workers never talk to
 // each other directly.
 
@@ -16,6 +16,19 @@ export const ASK_HUMAN = {
       options: { type: "array", items: { type: "string" }, description: "Optional suggested answers." },
     },
     required: ["question"],
+  },
+};
+
+export const REMEMBER = {
+  name: "remember",
+  description:
+    "Save one fact about this project that you had to find out and a later worker would need: a command that only works a " +
+    "certain way, a misleading error, a trap. Every agent reads it from then on, and the fleet records which session it " +
+    "came from. Not for progress, opinions, secrets, or what the README or your instructions already say.",
+  inputSchema: {
+    type: "object",
+    properties: { fact: { type: "string", description: "The fact in one or two sentences, standing on its own." } },
+    required: ["fact"],
   },
 };
 
@@ -68,6 +81,10 @@ export const LEAD_TOOLS = [
         criteria: { type: "array", items: { type: "string" }, description: "Acceptance criteria, each checkable." },
         harness: { type: "string", enum: ["claude", "codex", "pi"] },
         model: { type: "string", description: "Optional model for this worker." },
+        persona: {
+          type: "string",
+          description: "The factory persona this worker takes (see the roster in your instructions or fleet_status). It sets the worker's role guidance, skills, harness, model and standing criteria; harness and model given here override it.",
+        },
         start: { type: "boolean", description: "false holds the task until control_task start. Default true." },
       },
       required: ["prompt"],
@@ -137,10 +154,40 @@ export const LEAD_TOOLS = [
       "what the fleet added at launch, and what changed since (for example memory it wrote).",
     inputSchema: { type: "object", properties: { task }, required: ["task"] },
   },
+  {
+    name: "my_turns",
+    description: "The turns of your own session with what was said in each (t1, t2, …), as Wisdom recorded them. Use it to find the turns to cite in save_policy.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "save_policy",
+    description:
+      "Save a standing decision of the developer in .fleet/policies.md, so every agent follows it and you don't ask again. " +
+      "Only what the developer decided, never your own idea. Cite every turn of your session where it was discussed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        rule: { type: "string", description: "The rule in one or two sentences, standing on its own." },
+        why: { type: "string", description: "The developer's reason, if they gave one." },
+        turns: { type: "array", items: { type: "string" }, description: 'Every turn of the discussion, from the question to the decision: ["t12", "t13", "t17"].' },
+        replaces: { type: "string", description: "When the developer changed their mind: the text of the policy this one replaces. Its earlier sources are kept." },
+      },
+      required: ["rule", "turns"],
+    },
+  },
+  {
+    name: "forget",
+    description: "Remove a policy or a memory: a policy only when the developer says so, a memory when it is wrong or out of date.",
+    inputSchema: {
+      type: "object",
+      properties: { kind: { type: "string", enum: ["policy", "memory"] }, text: { type: "string", description: "Its text, or enough of it to match only one." } },
+      required: ["kind", "text"],
+    },
+  },
   { ...ASK_HUMAN, description: "Ask the developer a question and wait for their answer (they answer on the board). You can also just ask in your reply." },
 ];
 
-export const WORKER_TOOLS = [ASK_HUMAN, REPORT];
+export const WORKER_TOOLS = [ASK_HUMAN, REMEMBER, REPORT];
 
 export function toolsFor(role: string) {
   return role === "lead" ? LEAD_TOOLS : WORKER_TOOLS;

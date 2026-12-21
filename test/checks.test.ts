@@ -28,6 +28,13 @@ test("an edit after the last passing test is stale, and names the file", () => {
   assert.deepEqual(r.editsAfterCheck.map((x) => x.files), [["b.ts"]]);
 });
 
+test("the fleet saving a memory after the tests is not the worker's edit; a real edit still is", () => {
+  const turn = (tool: string, file: string) => ev([{ input: "x", calls: [call(1, 1, "Edit", { file_path: "a.ts" }, "ok", ["p1"]), call(1, 2, "Bash", { command: "npm test" }), call(1, 3, tool, {}, "ok", ["p2"])], patches: [patch(1, 1, "a.ts", "c1"), patch(1, 2, file, "c3")] }]);
+  assert.equal(staleCheck(turn("mcp__fleet__remember", ".fleet/memory.md")).verdict, "fresh");
+  assert.equal(staleCheck(turn("Bash", "b.ts")).verdict, "stale");
+  assert.equal(staleCheck(turn("Edit", ".fleet/memory.md")).verdict, "stale", "an edit the worker made itself counts");
+});
+
 test("a failing last check is failing; no checks at all is no_checks", () => {
   const failing = ev([{ input: "x", calls: [call(1, 1, "Write", { file_path: "a.ts" }), call(1, 2, "Bash", { command: "npx vitest run" }, "failed")] }]);
   assert.equal(staleCheck(failing).verdict, "failing");

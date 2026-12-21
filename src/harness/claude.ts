@@ -24,6 +24,7 @@ import type { DoctorLine, HarnessAdapter, ScanContext, SeatLaunch, SeatPlan } fr
 import { displayArgs } from "./types.ts";
 import { childIgnoringCase, claudeProjectDir, home, readJson, runnable, versionOf } from "./util.ts";
 import { IN, homeEnv, inSeat } from "../sandbox.ts";
+import { WORKER_TOOLS } from "../tools.ts";
 
 export const CLAUDE_HOOK_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "Notification", "PermissionRequest", "SessionEnd"];
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest"]);
@@ -110,7 +111,7 @@ export const claude: HarnessAdapter = {
       "--mcp-config", seen(mcpFile),
       ...(plan.role === "lead"
         ? ["--allowedTools", "mcp__fleet", "--disallowedTools", ...LEAD_DENIED]
-        : ["--allowedTools", "mcp__fleet__ask_human", "mcp__fleet__report", ...(headless ? ["--disallowedTools", "AskUserQuestion"] : [])]),
+        : ["--allowedTools", ...WORKER_TOOLS.map((t) => `mcp__fleet__${t.name}`), ...(headless ? ["--disallowedTools", "AskUserQuestion"] : [])]),
       "--append-system-prompt", plan.instructions,
     ];
     if (plan.model) args.push("--model", plan.model);
@@ -120,7 +121,9 @@ export const claude: HarnessAdapter = {
     return {
       command: cmd.command,
       args,
-      env: { ...plan.fleetEnv, MCP_TOOL_TIMEOUT: "86400000", ...(boxed ? homeEnv("claude") : {}) },
+      env: { ...plan.fleetEnv, MCP_TOOL_TIMEOUT: "86400000", ...(boxed ? homeEnv("claude") : {}),
+        // A worker's lessons go to the fleet's memory (the remember tool), which has sources; not to Claude's own.
+        ...(plan.role === "lead" ? {} : { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" }) },
       ...(headless ? { stdin: plan.prompt ?? "" } : {}),
       promptInArgs: false,
       launchSources: [

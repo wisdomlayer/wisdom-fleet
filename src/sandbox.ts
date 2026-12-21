@@ -259,6 +259,26 @@ export async function ensureEgress(rt: Runtime, o: { image: string; hosts: strin
   if (c.code !== 0) throw new Error(`${rt} could not attach the egress proxy to ${EGRESS_NETWORK}: ${c.err.trim().slice(0, 400)}`);
 }
 
+/**
+ * Installs a persona's skills in a private home, where each harness finds them by itself:
+ * ~/.claude/skills for Claude Code, ~/.agents/skills for Codex and Pi. Replaced each time, so an
+ * edited skill reaches the next turn. Returns the names installed.
+ */
+export function installSkills(hostHome: string, dirs: string[]): string[] {
+  const names: string[] = [];
+  for (const root of [path.join(hostHome, ".claude", "skills"), path.join(hostHome, ".agents", "skills")]) {
+    for (const dir of dirs) {
+      const name = path.basename(dir);
+      const to = path.join(root, name);
+      fs.rmSync(to, { recursive: true, force: true });
+      fs.mkdirSync(root, { recursive: true });
+      fs.cpSync(dir, to, { recursive: true });
+      if (!names.includes(name)) names.push(name);
+    }
+  }
+  return names;
+}
+
 /** Login files that seedHome copies into a private home when logins are shared. */
 const COPIED_LOGINS = [[".claude", ".credentials.json"], [".codex", "auth.json"], [".pi", "agent", "auth.json"]];
 

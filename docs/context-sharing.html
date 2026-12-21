@@ -83,6 +83,11 @@
   .lanes { display: grid; grid-template-columns: 150px 1fr 1fr 1fr 1fr; border: 1px solid var(--edge); border-radius: 12px; overflow: hidden; font-size: 13px; margin-top: 12px; }
   .lanes > div { padding: 10px 12px; border-bottom: 1px solid var(--edge); border-right: 1px solid var(--edge); background: var(--screen); }
   .lanes > div:nth-child(5n) { border-right: 0; }
+  .dotL { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #8a5cc4; }
+  .idea.four { grid-template-columns: 1fr 44px 1fr 44px 1fr 44px 1fr; }
+  .idea .node.l { border-color: #8a5cc4; }
+  .out { font: 12px/1.5 ui-monospace, Consolas, monospace; background: #111; color: #ddd; border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; }
+  .out .k-turn { color: #9ecbff; font-weight: 600; } .out .k-tool { color: #c9a8ff; } .out .k-info { color: #888; }
   .lanes > div.h { background: var(--card); font-weight: 650; font-size: 12.5px; }
   .lanes > div.who { background: var(--card); font-weight: 650; }
   .lanes > div.last { border-bottom: 0; }
@@ -98,32 +103,36 @@
 <body>
 <main>
   <h1>How agents share context in Wisdom Fleet</h1>
-  <p class="lede">Today every agent works alone: Wisdom records them all, but only the fleet reads that record, to check each agent's report. The proposal: let an agent look up exactly what it needs from another agent's record, such as a decision, a change or a test result. You'd see every lookup and decide how far agents may look.</p>
+  <p class="lede">You talk to one agent, the lead. Workers never talk to each other or to you. Wisdom records every worker's session, and the lead can read those records: that is how one worker's context reaches another today. The proposal: make that path deliberate. The fleet spots overlap, the lead passes on short, cited facts, and you see and control every hand-off.</p>
   <span class="status">Part 1 shows how the fleet works today. Part 2 is a design proposal and isn't built yet.</span>
 
   <div class="part">Part 1 · How it works today</div>
 
   <section>
-    <h2>Each agent works alone. Only the fleet reads Wisdom.</h2>
-    <p class="muted">Wisdom records every agent's session. The agents themselves can't read that record. The fleet reads it only after an agent reports, to check whether the agent's claims hold up.</p>
+    <h2>Workers work alone. The lead and the fleet read Wisdom.</h2>
+    <p class="muted">Each worker runs headless in its own worktree, one turn per message from the lead. Wisdom records every worker session. Workers can't read that record or reach each other. The lead can read any worker's session, and the fleet reads it to check each report.</p>
     <div class="lanes">
       <div class="h"></div><div class="h">1 · Start</div><div class="h">2 · Work</div><div class="h">3 · Report</div><div class="h">4 · Land</div>
-      <div class="who"><span class="dotA"></span>Agent A</div>
-      <div>Own worktree and branch. Gets the task text, criteria, and "several agents work in parallel"</div>
+      <div class="who"><span class="dotL"></span>Lead</div>
+      <div>Turns your goal into tasks: <code>create_task</code> for A and B, each with criteria</div>
+      <div>Can read either session (<code>read_worker</code>) and message a worker. <span class="x">Only when it thinks to look</span></div>
+      <div>Hears that each worker reported, with the fleet's checks</div>
+      <div class="wall" style="grid-row: span 3">The lead prepares a candidate; both branches are merged. <span class="x">If nobody looked, the clash shows only now: a conflict or a failing check.</span> <code>main</code> stays untouched until you approve.</div>
+      <div class="who"><span class="dotA"></span>Worker A</div>
+      <div>Own worktree and branch. Gets the task, the criteria, and "several agents work in parallel"</div>
       <div>Edits user.js: <code>name</code> → <code>displayName</code></div>
       <div>Calls <i>report</i>: criteria, files, the tests it ran</div>
-      <div class="wall" style="grid-row: span 2">Both branches are merged into a candidate. <span class="x">Only now does the clash show: a merge conflict or a failing check.</span> <code>main</code> stays untouched.</div>
-      <div class="who"><span class="dotB"></span>Agent B</div>
-      <div>Own worktree. <span class="x">Doesn't know who A is or what A is doing</span></div>
+      <div class="who"><span class="dotB"></span>Worker B</div>
+      <div>Own worktree. <span class="x">Doesn't know what A is doing</span></div>
       <div>Writes greet.js using <code>u.name</code>. <span class="x">Can't see A's rename</span></div>
       <div>Calls <i>report</i>, with its own tests passing</div>
       <div class="who last">Wisdom</div>
-      <div class="last">Starts recording both sessions (hooks in each agent's settings)</div>
+      <div class="last">Starts recording both worker sessions</div>
       <div class="last">Records every call and every file change, separately for A and B</div>
       <div class="last"><span class="y">The fleet reads it:</span> were tests run after the last edit? Do the claims match the evidence?</div>
       <div class="last">Traces each line of the landed commit to the step that wrote it</div>
     </div>
-    <p class="muted" style="margin-top:12px">Why agents can't read Wisdom: their worktrees sit outside the repo, so running <code>wisdom glance</code> there replies "not inside a Wisdom project". And their instructions never mention other agents' sessions.</p>
+    <p class="muted" style="margin-top:12px">Why workers can't read Wisdom: their worktrees sit outside the repo (and often inside a container), so <code>wisdom glance</code> there finds no project. Their instructions never mention other sessions, and they have no tool to reach another worker. Only the lead has <code>read_worker</code>.</p>
   </section>
 
   <section>
@@ -132,10 +141,11 @@
       <div class="screen">
         <div class="bar"><i></i><i></i><i></i>&nbsp; Board · Ready for review</div>
         <div class="body">
-          <div class="card"><div class="t"><span class="dotA"></span>Rename user field</div><div class="s">Reported · tests after last edit ✓ · claims supported</div></div>
-          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Reported · tests after last edit ✓ · claims supported</div></div>
-          <div class="s muted" style="margin:6px 0 4px">No link between the cards; each looks fine on its own.</div>
-          <div class="ask"><b>Land both</b> <span class="badge">failed</span>
+          <div class="card"><div class="t"><span class="dotL"></span>Lead</div><div class="s">turn finished · idle</div></div>
+          <div class="card"><div class="t"><span class="dotA"></span>Rename user field</div><div class="s">Reported · tests after last edit ✓ · by lead · sandbox</div></div>
+          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Reported · tests after last edit ✓ · by lead · sandbox</div></div>
+          <div class="s muted" style="margin:6px 0 4px">No link between the worker cards; each looks fine on its own.</div>
+          <div class="ask"><b>Candidate A + B</b> <span class="badge">failed</span>
             <div class="term">candidate: merge A + B onto main
 npm test  ✗  greet.js: u.name is undefined
 main unchanged</div></div>
@@ -143,95 +153,97 @@ main unchanged</div></div>
       </div>
       <div class="what">
         <b>Where overlap shows up</b>
-        <p>Only when you land, as a conflict or a failing check on the combined code. The fleet keeps <code>main</code> safe, but by then B's work is already built on the old field.</p>
-        <b>How you pass context today</b>
-        <p>By hand. You read A's diff, then type a message to B in its composer: "A renamed name to displayName, use that." The fleet types it into B's terminal.</p>
+        <p>When the lead happens to read both sessions or diffs, or else when the work is combined, as a conflict or a failing check. The fleet keeps <code>main</code> safe, but by then B's work is built on the old field.</p>
+        <b>How context passes today</b>
+        <p>Through the lead, and only when someone asks. You tell the lead: "A renamed name to displayName; make sure B uses it." The lead can read A's session with <code>read_worker</code>, then <code>message_worker</code> B. That message becomes B's next turn, shown on B's Output tab as <code>[lead] …</code>. You can't message B directly.</p>
         <b>What a retry knows</b>
-        <p>It starts a new session in the same worktree. It gets the original task plus one line: "This is a retry of an earlier attempt. Check the worktree's current state before you change anything." It sees the files, not the last attempt's conversation or your corrections.</p>
+        <p>A new session in the same worktree. It gets the original task plus one line: "This is a retry of an earlier attempt. Check the worktree's current state before you change anything." It sees the files, not the last attempt's decisions or your corrections, unless the lead reads them and sends them on.</p>
       </div>
     </div>
   </section>
 
-  <div class="part">Part 2 · Proposed: agents share context through Wisdom</div>
+  <div class="part">Part 2 · Proposed: the lead shares context, from Wisdom's record</div>
 
-  <!-- THE IDEA -->
   <section>
     <h2>The idea in one picture</h2>
-    <p class="muted">Wisdom already records every agent's session: what it was asked, what it ran, what it changed. The fleet turns that record into something agents can ask questions of.</p>
-    <div class="idea">
-      <div class="node a"><b><span class="dotA"></span>Agent A</b><span>renames <code>name</code> → <code>displayName</code></span></div>
+    <p class="muted">Workers stay isolated: they never read or message each other. The fleet watches the record for overlap and tells the lead. The lead looks up the facts that matter and passes them on, with their source.</p>
+    <div class="idea four">
+      <div class="node a"><b><span class="dotA"></span>Worker A</b><span>renames <code>name</code> → <code>displayName</code></span></div>
       <div class="arr">→</div>
       <div class="node w"><b>Wisdom record</b><span>A's request, edits, tests, your corrections</span></div>
       <div class="arr">→</div>
-      <div class="node b"><b><span class="dotB"></span>Agent B</b><span>asks "what changed in user.js, and why?"</span></div>
+      <div class="node l"><b><span class="dotL"></span>Lead</b><span>told "A and B both touch user.js"; looks up what changed</span></div>
+      <div class="arr">→</div>
+      <div class="node b"><b><span class="dotB"></span>Worker B</b><span>gets a short, cited message in its next turn</span></div>
     </div>
-    <p class="muted" style="margin-top:12px">B gets a short, cited answer ("A renamed the field in turn 2, because you asked for displayName everywhere"), not A's whole conversation.</p>
+    <p class="muted" style="margin-top:12px">B gets "A renamed the field to displayName (A's turn 2: you asked for displayName everywhere). Use it in greet.js." It doesn't get A's whole conversation, and it never talks to A.</p>
     <div class="grid2" style="margin-top:16px">
-      <div class="cmp bad"><h3>Today, without context sharing</h3><ul>
-        <li>B keeps using the old field; it breaks only when you combine the results</li>
-        <li>You relay information between agents by hand</li>
-        <li>A retry starts blind and repeats rejected ideas</li>
+      <div class="cmp bad"><h3>Today</h3><ul>
+        <li>Overlap is found only if the lead happens to look, or at landing</li>
+        <li>You notice and tell the lead what to pass on</li>
+        <li>A retry starts without the last attempt's decisions</li>
       </ul></div>
-      <div class="cmp good"><h3>With context sharing</h3><ul>
-        <li>B learns about A's change before it writes code that depends on it</li>
-        <li>Agents look things up themselves; you stay in control of what they can see</li>
-        <li>A retry starts from the last attempt's decisions and your corrections</li>
+      <div class="cmp good"><h3>Proposed</h3><ul>
+        <li>The fleet tells the lead when two workers touch the same files</li>
+        <li>The lead passes on cited facts; you see each hand-off and can require your OK</li>
+        <li>A retry starts from a brief of the last attempt, which you can edit</li>
       </ul></div>
     </div>
   </section>
 
-  <!-- MOMENT 1 -->
   <section>
-    <h2><span class="step">1</span>You see when agents overlap</h2>
+    <h2><span class="step">1</span>The fleet tells the lead when workers overlap</h2>
     <div class="grid2">
       <div class="screen">
         <div class="bar"><i></i><i></i><i></i>&nbsp; Board</div>
         <div class="body">
+          <div class="card"><div class="t"><span class="dotL"></span>Lead</div><div class="s">[fleet] Rename user field and Add greeting both changed user.js</div>
+            <span class="chip">working</span></div>
           <div class="card"><div class="t"><span class="dotA"></span>Rename user field</div><div class="s">Edit user.js · 20s</div>
-            <span class="chip">working</span><span class="chip b">B depends on this</span></div>
-          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Read A's change to user.js · 5s</div>
-            <span class="chip">working</span><span class="chip a">uses A's work</span></div>
+            <span class="chip">working</span><span class="chip b">overlaps Add greeting</span></div>
+          <div class="card"><div class="t"><span class="dotB"></span>Add greeting</div><div class="s">Read user.js · 5s</div>
+            <span class="chip">working</span><span class="chip a">overlaps Rename user field</span></div>
         </div>
       </div>
       <div class="what">
         <b>What happens</b>
-        <p>Wisdom shows which files each agent has touched. When two tasks touch the same file, the fleet links their cards and tells both agents.</p>
+        <p>Wisdom shows which files each worker has read and changed. When two live tasks touch the same file, the fleet links their cards and sends the lead a <code>[fleet]</code> notice, the same way it reports questions and failures today.</p>
         <b>What you see</b>
-        <p>A link between the two cards: "uses A's work" on one, "B depends on this" on the other. Click either one to see exactly what was shared.</p>
-        <div class="today"><p><b>Today:</b> no link. Both cards look fine until the combined code fails at landing.</p></div>
+        <p>An "overlaps" chip on both cards, and the notice in the lead's session. Nothing is sent to the workers yet; the lead decides whether it matters.</p>
+        <div class="today"><p><b>Today:</b> no overlap notice. Both cards look fine until the lead looks or the combined code fails.</p></div>
       </div>
     </div>
   </section>
 
-  <!-- MOMENT 2 -->
   <section>
-    <h2><span class="step">2</span>An agent looks up another agent's work</h2>
+    <h2><span class="step">2</span>The lead passes on cited context</h2>
     <div class="grid2">
       <div class="screen">
         <div class="bar"><i></i><i></i><i></i>&nbsp; Add greeting · <b style="color:var(--ink)">Context</b> tab</div>
-        <div class="tabs"><span>Terminal</span><span>Diff</span><span>Evidence</span><span class="on">Context</span></div>
+        <div class="tabs"><span>Output</span><span>Diff</span><span>Evidence</span><span class="on">Context</span></div>
         <div class="body">
-          <div class="row"><div class="when">10:42</div><div><b>Asked about A's work</b>
+          <div class="row"><div class="when">10:42</div><div><b>The lead looked up A's work</b>
             <div class="muted" style="font-size:13px">"What changed in user.js, and why?"</div>
             <div class="quote">Renamed <code>name</code> to <code>displayName</code> in user.js. You asked for displayName everywhere (turn 2).</div>
             <div class="cite">from <span class="dotA"></span>Rename user field · t2/c3 · open ↗</div></div></div>
-          <div class="row"><div class="when">10:43</div><div><b>Changed its plan</b>
-            <div class="muted" style="font-size:13px">greet.js now reads <code>u.displayName</code></div></div></div>
+          <div class="row"><div class="when">10:42</div><div><b>Sent to this worker as its next turn</b>
+            <div class="out"><span class="k-turn">── turn 3 · lead ──</span>
+[lead] Rename user field renamed name → displayName (its t2/c3). Use u.displayName in greet.js.
+<span class="k-tool">→ Edit greet.js</span></div></div></div>
         </div>
       </div>
       <div class="what">
         <b>What happens</b>
-        <p>B uses a fleet tool to ask its question. The fleet finds the answer in Wisdom's record of A's session and returns the relevant part with its position (turn 2, call 3).</p>
+        <p>The lead reads the relevant step of A's session through Wisdom and sends B a short message with the position it came from (turn 2, call 3). The fleet logs that message as a hand-off: from which task, which steps, to which task.</p>
         <b>What you see</b>
-        <p>A new <b style="display:inline">Context</b> tab on each task: everything the agent read from others, with a link to the original step. Nothing is shared out of view.</p>
-        <b>Why it's better than copying chats</b>
-        <p>It's short, it can be traced to its source, and it leaves out the rest of A's conversation.</p>
-        <div class="today"><p><b>Today:</b> no Context tab, and agents have no lookup tool. You read A's diff and type the summary to B yourself.</p></div>
+        <p>A <b style="display:inline">Context</b> tab on each worker: everything the lead passed to it from other workers, each with a link to the original step. Nothing moves between workers out of view.</p>
+        <b>Why through the lead</b>
+        <p>Workers stay simple and isolated. One agent, the one you talk to, decides what is worth sharing, and every hand-off has a source.</p>
+        <div class="today"><p><b>Today:</b> the lead can already do this with <code>read_worker</code> and <code>message_worker</code>, but nothing prompts it to, and there's no Context tab: the hand-off is just a line in B's Output.</p></div>
       </div>
     </div>
   </section>
 
-  <!-- MOMENT 3 -->
   <section>
     <h2><span class="step">3</span>A retry starts where the last attempt left off</h2>
     <div class="grid2">
@@ -239,9 +251,9 @@ main unchanged</div></div>
         <div class="bar"><i></i><i></i><i></i>&nbsp; Checkout flow · Retry</div>
         <div class="body">
           <div class="handoff">
-            <h4>Context for attempt 2 <span class="muted" style="font-weight:400">· from attempt 1's record</span></h4>
+            <h4>Brief for attempt 2 <span class="muted" style="font-weight:400">· drafted by the lead from attempt 1's record</span></h4>
             <ul>
-              <li><b>Your correction:</b> drop guest checkout <span class="cite">t4</span></li>
+              <li><b>Your correction (through the lead):</b> drop guest checkout <span class="cite">t4</span></li>
               <li><b>Decided:</b> keep the payment form in one step <span class="cite">t2</span></li>
               <li><b>Tried and failed:</b> Stripe test keys missing <span class="cite">t3/c5</span></li>
               <li><b>Still open:</b> tax rounding for EUR</li>
@@ -252,51 +264,50 @@ main unchanged</div></div>
       </div>
       <div class="what">
         <b>What happens</b>
-        <p>When you retry or replace an agent, the fleet reads the last attempt's record. It drafts a short brief from what you corrected, what was decided, what failed and what's still open.</p>
+        <p>When a task is retried, the lead reads the last attempt's record and drafts a short brief: what you corrected, what was decided, what failed and what's still open. The brief becomes part of the new attempt's first turn.</p>
         <b>What you see</b>
-        <p>The brief before the new agent starts. You can edit it or drop lines. Each line links to where it happened, so you can check it.</p>
-        <div class="today"><p><b>Today:</b> a retry gets the original task plus "check the worktree's current state". Your corrections from the last attempt are lost.</p></div>
+        <p>The brief before the new worker starts. You can edit it or drop lines. Each line links to where it happened, so you can check it.</p>
+        <div class="today"><p><b>Today:</b> a retry gets the original task plus "check the worktree's current state". The last attempt's decisions reach it only if the lead sends them.</p></div>
       </div>
     </div>
   </section>
 
-  <!-- MOMENT 4 -->
   <section>
-    <h2><span class="step">4</span>You decide how far agents may look</h2>
+    <h2><span class="step">4</span>You decide how much the lead may share</h2>
     <div class="grid2">
       <div class="screen">
         <div class="bar"><i></i><i></i><i></i>&nbsp; Settings · Context sharing</div>
         <div class="body">
-          <div class="set"><span>Agents can read</span><span class="seg"><span>Nothing</span><span class="on">This fleet</span><span>Whole repo history</span></span></div>
-          <div class="set"><span>Tell agents about overlapping files</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
-          <div class="set"><span>Ask me before an agent reads another's work</span><span class="seg"><span class="on">No</span><span>Yes</span></span></div>
+          <div class="set"><span>The lead may read</span><span class="seg"><span>Nothing</span><span class="on">This fleet</span><span>Whole repo history</span></span></div>
+          <div class="set"><span>Tell the lead about overlapping files</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
+          <div class="set"><span>Ask me before the lead passes context between workers</span><span class="seg"><span class="on">No</span><span>Yes</span></span></div>
           <div class="set"><span>Brief retries from the last attempt</span><span class="seg"><span>Off</span><span class="on">On</span></span></div>
-          <div style="margin-top:10px" class="ask"><b>Add greeting wants to read Rename user field's work</b>
-            <div class="muted" style="font-size:12.5px">"What changed in user.js, and why?"</div>
+          <div style="margin-top:10px" class="ask"><b>The lead wants to pass Rename user field's change to Add greeting</b>
+            <div class="muted" style="font-size:12.5px">"Rename user field renamed name → displayName (t2/c3). Use u.displayName."</div>
             <div class="btns"><span class="btn p">Allow</span><span class="btn">Allow for this fleet</span><span class="btn">Deny</span></div></div>
         </div>
       </div>
       <div class="what">
         <b>The controls</b>
-        <p><b style="display:inline">Scope:</b> agents can read only the tasks running now, or also past sessions in this repo, or nothing.</p>
-        <p><b style="display:inline">Ask first:</b> with this on, every lookup appears in <b style="display:inline">Needs you</b> (shown below the settings), and nothing is read until you allow it.</p>
-        <p><b style="display:inline">Always visible:</b> every lookup is listed in the Context tab, so sharing never happens without a record.</p>
-        <div class="today"><p><b>Today:</b> nothing to set, because agents can't read anything outside their own worktree.</p></div>
+        <p><b style="display:inline">Scope:</b> the lead may read only the tasks running now, or also past sessions in this repo, or nothing.</p>
+        <p><b style="display:inline">Ask first:</b> with this on, the lead asks you before each hand-off, in its own session or on the board, and nothing is sent until you allow it. Same as a permission request, today.</p>
+        <p><b style="display:inline">Always visible:</b> every hand-off is listed in the receiving worker's Context tab.</p>
+        <div class="today"><p><b>Today:</b> nothing to set. The lead can read any worker in this fleet, and it passes context only when it decides to.</p></div>
       </div>
     </div>
   </section>
 
-  <!-- WHAT IT IS / ISN'T -->
   <section>
     <h2>What it is, and what it isn't</h2>
     <table>
       <tr><th>It is</th><th>It isn't</th></tr>
-      <tr><td><span class="ok">✓</span> Agents looking up specific, cited facts from Wisdom's record</td><td><span class="no">✗</span> Pasting one agent's whole chat into another</td></tr>
-      <tr><td><span class="ok">✓</span> Agents can read each other's work, never change it</td><td><span class="no">✗</span> Agents editing each other's worktrees</td></tr>
-      <tr><td><span class="ok">✓</span> Visible to you in every case, with its source</td><td><span class="no">✗</span> Hidden agent-to-agent chatter</td></tr>
+      <tr><td><span class="ok">✓</span> The lead passing on specific, cited facts from Wisdom's record</td><td><span class="no">✗</span> Pasting one worker's whole chat into another</td></tr>
+      <tr><td><span class="ok">✓</span> Every hand-off going through the lead, the agent you talk to</td><td><span class="no">✗</span> Workers reading or messaging each other</td></tr>
+      <tr><td><span class="ok">✓</span> Workers changing only their own worktree</td><td><span class="no">✗</span> One worker editing another's work</td></tr>
+      <tr><td><span class="ok">✓</span> Visible to you in every case, with its source</td><td><span class="no">✗</span> Hidden chatter between agents</td></tr>
       <tr><td><span class="ok">✓</span> Limited by the scope you choose</td><td><span class="no">✗</span> Unlimited access to all your history</td></tr>
     </table>
-    <p class="muted" style="margin-top:14px">Two choices for you before building: the default scope (this fleet only, or whole repo history), and whether lookups need your approval by default.</p>
+    <p class="muted" style="margin-top:14px">Two choices for you before building: how far the lead may read by default (this fleet, or the whole repo's history), and whether hand-offs need your approval by default.</p>
   </section>
 </main>
 </body>

@@ -10,6 +10,7 @@
 //
 // Missing evidence alone never proves a worker skipped a step: recording gaps are shown.
 
+import { MEMORY_FILE, POLICIES_FILE } from "./knowledge.ts";
 import type { EvidenceCall, EvidencePatch, SessionEvidence } from "./wisdom.ts";
 
 export const DEFAULT_CHECK_PATTERN =
@@ -39,6 +40,14 @@ export function isCheckCall(c: EvidenceCall, pattern: RegExp, configured?: strin
   if (!cmd) return false;
   if (configured && cmd.includes(configured)) return true;
   return pattern.test(cmd);
+}
+
+const isFleetFile = (f: string) => [POLICIES_FILE, MEMORY_FILE].includes(f.replaceAll("\\", "/"));
+
+/** The fleet wrote its policies or memory while this call ran (remember, or another agent's): not this worker's edit. */
+function fleetWrote(c: EvidenceCall, patches: EvidencePatch[]): boolean {
+  const files = EDIT_TOOLS.has(c.tool) ? [] : filesOf(c, patches);
+  return files.length > 0 && files.every(isFleetFile);
 }
 
 /** An edit that happened: an observed patch, or an edit tool that finished ok (not pending, denied or failed). */
@@ -72,10 +81,10 @@ export function staleCheck(ev: SessionEvidence, opts: { pattern?: RegExp; checkC
 
   const patches = ev.turns.flatMap((t) => t.patches);
   const calls = ordered(ev);
-  const outsideCalls = patches.filter((p) => !p.during).map((p) => `t${p.turn} ${p.file}`);
+  const outsideCalls = patches.filter((p) => !p.during && !isFleetFile(p.file)).map((p) => `t${p.turn} ${p.file}`);
 
   const checks = calls.filter((x) => isCheckCall(x.call, pattern, opts.checkCommand));
-  const edits = calls.filter((x) => isEditCall(x.call) && !isCheckCall(x.call, pattern, opts.checkCommand));
+  const edits = calls.filter((x) => isEditCall(x.call) && !fleetWrote(x.call, patches) && !isCheckCall(x.call, pattern, opts.checkCommand));
   const lastEditX = edits.at(-1);
   const lastEdit = lastEditX ? { position: lastEditX.pos, files: filesOf(lastEditX.call, patches) } : null;
 
@@ -176,7 +185,7 @@ export function claimsCheck(input: {
   const pattern = input.pattern ?? DEFAULT_CHECK_PATTERN;
   const calls = ordered(ev);
   const patches = ev.turns.flatMap((t) => t.patches);
-  const edits = calls.filter((x) => isEditCall(x.call) && !isCheckCall(x.call, pattern, input.checkCommand));
+  const edits = calls.filter((x) => isEditCall(x.call) && !fleetWrote(x.call, patches) && !isCheckCall(x.call, pattern, input.checkCommand));
   const lastEditOrder = edits.at(-1)?.pos.order ?? -1;
   const editedFiles = new Set(edits.flatMap((x) => filesOf(x.call, patches)).map((f) => f.replaceAll("\\", "/")));
 
