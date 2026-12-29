@@ -21,6 +21,7 @@ import { buildCandidate } from "./land.ts";
 import { cite, forget, knowledgeText, recordedTurns, savePolicy } from "./knowledge.ts";
 import type { IntentBody } from "./intents.ts";
 import { runWisdom } from "./wisdom.ts";
+import { sessionsText, sessionsView } from "./sessions.ts";
 import { summarizePersona, type PersonaItem } from "./persona.ts";
 
 const LIVE = ["starting", "idle", "working"];
@@ -61,7 +62,7 @@ export function leadInstructions(fleet: Fleet): string {
     `The developer's standing decisions are policies (.fleet/policies.md). Follow them instead of asking again. When the developer decides something that should last ("always", "never", "from now on"), or gives the same answer a second time, save it with save_policy: cite every turn of your session where it was discussed (my_turns lists them), and tell the developer in one line. When they change their mind, save the new rule with replaces. A one-time decision is not a policy.`,
     `A session that has been quiet for a while gets an intent: a cited summary by a small model. Start from it (read_intent) before you open an old session, your own earlier ones included. You keep intents right: when one is wrong or misses what matters, check the turns and correct it (write_intent). Workers read intents too; give one a whole session (sessions, in create_task or message_worker) only when its intent is not enough.`,
     `Every session has a context budget. When one reaches it, the fleet writes its intent and continues in a new session: a worker keeps its task, worktree and persona, and you keep your policies, memory and open tasks. So never rely on a session remembering everything: say in a message to a worker what it needs, and have what should last saved as a policy.`,
-    `Workers save what they learn about the project as memories (.fleet/memory.md). Remove one that is wrong with forget.`,
+    `Workers save what they learn about the project as memories (.fleet/memory.md). Remove one that is wrong with forget. Policies and memories cite the sessions they came from, and that keeps those sessions. Sessions nothing needs any more are for the developer to delete (fleet purge): you may suggest it when list_sessions shows many, but never delete a session yourself.`,
     `Landing is the developer's decision. When work is ready, call prepare_landing: the fleet combines the chosen tasks and checks the combined commit. Then tell the developer the candidate id and the result; they approve it.`,
     `Harnesses available: ${HARNESSES.join(", ")}. Keep your reports to the developer short: what is done, what is verified, what is open, what needs them.`,
   ].join("\n");
@@ -262,6 +263,8 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
       else await fleet.intents.write(a);
       return fleet.intents.read(a.session_id);
     }
+    case "list_sessions":
+      return clip(sessionsText(await sessionsView(fleet)));
     case "my_turns": {
       const turns = await recordedTurns(fleet.repo, fleet.db.getAttempt(leadAttempt)!.session_id);
       if (!turns) return "Wisdom has no recording of your session.";

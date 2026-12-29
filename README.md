@@ -165,6 +165,23 @@ Set them with `fleet config workerBudget 90k` and `fleet config leadBudget 300k`
 - If a harness compacts its context by itself before the budget, the size drops and the session goes on.
 - The checks count edits and tests over all of a task's sessions.
 
+## Sessions: what is still needed, and what can go
+
+Recordings pile up. `fleet sessions` lists each one with what keeps it:
+
+- a policy, a memory or a skill cites it. For a skill, put a line such as `From: 175e51c4 t12` in its
+  `SKILL.md` (in `.fleet/skills`, `.claude/skills` or `.agents/skills`)
+- its work landed, through the fleet or by merging its branch yourself
+- its task is not finished (archive or land it), or it is the current lead's
+- it was active in the last 14 days
+- the fleet did not start it, so it is not the fleet's to judge
+
+`fleet purge` takes the ones nothing keeps, or those you name, and passes them to `wisdom delete`, which
+lists them and asks you at the terminal. Nothing goes without your yes, and a session something keeps is
+refused. The lead can see the list and suggest a purge; it cannot run one. Removing a policy or memory
+deletes no session, it only stops keeping it. A purge deletes the recording on this machine and its intent.
+The harness's own copy, and one your Wisdom team already has, stay.
+
 ## Persona: what shapes each agent's decisions
 
 For every seat the fleet records everything its harness reads to decide what to do, at launch and
@@ -332,6 +349,7 @@ State lives in `~/.wisdom-fleet/<repo>-<hash>/` (database, worktrees, seat logs)
 | `src/harness/` | One adapter per harness (Claude Code, Codex, Pi) and the Pi extension |
 | `src/lead.ts`, `src/tools.ts` | The lead's instructions and tools; workers' instructions |
 | `src/budget.ts` | Context budgets: reads a session's context size and writes the handover to its next session |
+| `src/sessions.ts` | What keeps each recorded session, and which ones a purge may delete |
 | `src/factory.ts` | Reads and checks `.fleet/factory.yaml`: the lead, the culture and the personas |
 | `src/intents.ts` | Writes, checks and serves the cited summaries of quiet sessions |
 | `src/knowledge.ts` | Reads and edits `.fleet/policies.md` and `.fleet/memory.md`, and checks the turns they cite |

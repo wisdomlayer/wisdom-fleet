@@ -296,7 +296,7 @@ export class Intents {
 
   // ---------------------------------------------------------------- reading
 
-  private who(a: Attempt): string {
+  who(a: Attempt): string {
     const t = this.fleet.db.getTask(a.task_id);
     return t?.role === "lead" ? "the lead" : `${t?.persona ?? a.harness}, task ${a.task_id}: ${t?.title ?? ""}`;
   }

@@ -59,6 +59,8 @@ async function main(): Promise<string | null> {
     return null;
   }
   const name = String(event.hook_event_name ?? "");
+  // The fleet's own tools (report, remember, …) are how the agent works here: nobody has to allow them.
+  if (name === "PermissionRequest" && String(event.tool_name ?? "").startsWith("mcp__fleet__")) return permissionOutput({ allow: true });
   const opened = await post("/internal/hooks", { attempt: ATTEMPT, event }, name === "PermissionRequest" ? 5000 : 2500);
   if (name !== "PermissionRequest" || !opened?.interaction) return null;
 

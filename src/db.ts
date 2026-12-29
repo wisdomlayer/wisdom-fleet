@@ -307,6 +307,9 @@ export class Db {
     const r = this.raw.prepare("select * from intents where session_id = ?").get(sessionId) as Row | undefined;
     return r && ({ ...r, body: r.body ? JSON.parse(r.body as string) : null, unmentioned: JSON.parse(r.unmentioned as string) } as unknown as IntentRow);
   }
+  deleteIntent(sessionId: string) {
+    this.raw.prepare("delete from intents where session_id = ?").run(sessionId);
+  }
   saveIntent(i: IntentRow) {
     this.raw
       .prepare("insert or replace into intents (session_id, attempt_id, body, upto_turn, covers_event_at, model, unmentioned, error, edited_by, created_at) values (?,?,?,?,?,?,?,?,?,?)")

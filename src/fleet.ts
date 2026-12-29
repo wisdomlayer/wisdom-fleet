@@ -1078,7 +1078,7 @@ export class Fleet extends EventEmitter {
       }
       return;
     }
-    if (event.hook_event_name !== "Stop" && tokens >= budget * OVER && !this.keepSession.has(attemptId)) this.cutTurn(attemptId, tokens, budget);
+    if (event.hook_event_name !== "Stop" && event.tool_name !== "mcp__fleet__report" && tokens >= budget * OVER && !this.keepSession.has(attemptId)) this.cutTurn(attemptId, tokens, budget);
   }
 
   /** Stops a running turn that is far over its budget. Its session continues in a new one. */

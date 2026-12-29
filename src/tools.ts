@@ -202,6 +202,13 @@ export const LEAD_TOOLS = [
     inputSchema: { type: "object", properties: { task }, required: ["task"] },
   },
   {
+    name: "list_sessions",
+    description:
+      "Every recorded session with what keeps it: a policy, memory or skill that cites it, landed work, an unfinished task, recent use. " +
+      "Those nothing keeps can be purged, by the developer only (fleet purge): you may suggest it.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "my_turns",
     description: "The turns of your own session with what was said in each (t1, t2, …), as Wisdom recorded them. Use it to find the turns to cite in save_policy.",
     inputSchema: { type: "object", properties: {} },

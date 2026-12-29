@@ -17,6 +17,7 @@ import { SeatConnection } from "./seats.ts";
 import { formatStream } from "./stream.ts";
 import * as box from "./sandbox.ts";
 import { parseBudget } from "./budget.ts";
+import { forgetPurged, sessionsView } from "./sessions.ts";
 import type { Fleet } from "./fleet.ts";
 import { approveCandidate, buildCandidate, previewCleanup, previewLand, removeTask } from "./land.ts";
 import type { WorkerReport } from "./checks.ts";
@@ -158,6 +159,8 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     await fleet.intents.write(fleet.intents.attempt(m[1]));
     return { text: await fleet.intents.read(m[1]) };
   });
+  route("GET", "/api/sessions", () => sessionsView(fleet));
+  route("POST", "/api/sessions/purged", async (_q, _s, _m, b) => ({ gone: await forgetPurged(fleet, ((b.sessions as unknown[]) ?? []).map(String)) }));
   route("GET", "/api/settings", () => fleet.board().settings);
   route("POST", "/api/settings", (_q, _s, _m, b) => {
     // Check the sandbox's network and limits before saving: a bad value would only fail at the next launch.

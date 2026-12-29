@@ -50,7 +50,7 @@ async function turn(prompt) {
   for (const [, n] of ("use 100 " + now).matchAll(/use (\\d+)/g)) {
     fs.appendFileSync(tr, JSON.stringify({ type: "assistant", message: { usage: { input_tokens: Number(n) } } }) + "\\n");
     await hook("PostToolUse", { tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "u" + Math.random() });
-    await new Promise((r) => setTimeout(r, 300)); // the model's next call: a cut turn never gets past this
+    await new Promise((r) => setTimeout(r, Number(n) >= 1300 ? 5000 : 300)); // the model thinks: a cut turn never gets past this
   }
   fs.appendFileSync(rec, JSON.stringify("finished") + "\\n");
   await hook("Stop", { last_assistant_message: "ok" });

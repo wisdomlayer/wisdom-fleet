@@ -15,6 +15,7 @@ import * as box from "./sandbox.ts";
 import { fleetHome } from "./paths.ts";
 import * as knowledge from "./knowledge.ts";
 import { tokensText } from "./budget.ts";
+import { choosePurge, sessionLine, sessionsText, type SessionView } from "./sessions.ts";
 import { FACTORY_FILE, loadFactory, STARTER, STARTER_CULTURE, STARTER_IMPLEMENTER } from "./factory.ts";
 
 const DEFAULT_PORT = Number(process.env.FLEET_PORT ?? 7480);
@@ -39,6 +40,8 @@ Knowledge (.fleet/policies.md and .fleet/memory.md; every agent reads them)
   fleet intent                    Sessions with an intent: a cited summary, written once a session goes quiet
   fleet intent <task|session> [--write]
                                   Show one; --write writes it now (one run of the intentModel)
+  fleet sessions                  Every recorded session, with what keeps it (a policy, landed work, …)
+  fleet purge [<session>...]      Delete sessions nothing keeps, after Wisdom lists them and you say yes
 
 Lead (you talk only to the lead; it creates tasks, messages workers and answers them.
       Workers run headless, one turn per message, and never talk to each other.)
@@ -167,6 +170,25 @@ function printBoard(state: any) {
     for (const c of cands) console.log(`  ${c.id}  ${c.state}  → ${c.target}  ${c.detail ?? ""}`);
   }
   if (!state.tasks.length) console.log('No tasks yet. Ask the lead for work: fleet ask "<what to do>" (start it first: fleet lead start)');
+}
+
+/** Lists what nothing keeps and hands it to `wisdom delete`, which asks at this terminal. No --yes: only a person confirms. */
+async function purge(refs: string[]) {
+  if (process.env.FLEET_ROLE) throw new Error("only the developer purges sessions: suggest it to them");
+  const chosen = choosePurge((await api("GET", "/api/sessions")) as SessionView[], refs).slice(0, 500); // a command line has a limit
+  if (!chosen.length) return console.log("Nothing to purge: something keeps every session. See why with: fleet sessions");
+  console.log(`Nothing keeps ${chosen.length === 1 ? "this session" : `these ${chosen.length} sessions`}:\n${chosen.map(sessionLine).join("\n")}\n`);
+  const ids = chosen.map((s) => s.id);
+  const cli = resolveWisdomCli();
+  const cwd = await g.repoRoot(process.cwd());
+  const code = await new Promise<number>((resolve, reject) => {
+    const child = spawn(cli.cmd, [...cli.prefix, "delete", ...ids], { cwd, stdio: "inherit" });
+    child.on("error", reject);
+    child.on("exit", (c) => resolve(c ?? 1));
+  });
+  const { gone } = (await api("POST", "/api/sessions/purged", { sessions: ids })) as { gone: string[] };
+  if (gone.length) console.log(`Their intents were removed too.`);
+  process.exitCode = code;
 }
 
 async function doctor() {
@@ -428,6 +450,12 @@ export async function main(argv: string[]) {
       const r = await (values.write ? api("POST", at, {}) : api("GET", at));
       return console.log(r.text);
     }
+    case "sessions": {
+      const all = (await api("GET", "/api/sessions")) as SessionView[];
+      return values.json ? out(all) : console.log(sessionsText(all));
+    }
+    case "purge":
+      return purge(positionals);
     case "forget": {
       const r = knowledge.forget(await g.repoRoot(process.cwd()), positionals.join(" "));
       return console.log(`Removed the ${r.kind}: ${r.entry.text}${r.entry.sources.length ? `\n    ${r.entry.sources.join("\n    ")}` : ""}`);
