@@ -1,9 +1,9 @@
-# Wisdom: after each push to fleet-foundation (a merge included), link the commits GitHub made
+# Wisdom: after each push to main (a merge included), link the commits GitHub made
 # (squash and rebase merges) to the records of the pull request's commits. See docs/team.md#ci.
 name: wisdom links
 on:
   push:
-    branches: ["fleet-foundation"]
+    branches: ["main"]
 permissions:
   contents: write        # to push Wisdom's link refs (refs/wisdom/...), never a branch
   pull-requests: read    # to ask which pull request made a commit
