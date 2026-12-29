@@ -16,7 +16,9 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
       # Pinned: npm's latest may be an older Wisdom without relink. Update it with the team's.
-      - run: npm install -g @wisdomlayer/wisdom@0.14.2
+      # The team's data is on the Wisdom server (store: in wisdom-team.yaml), which needs the server package.
+      - run: npm install -g @wisdomlayer/wisdom@0.14.2 @wisdomlayer/server@0.3.0
       - run: wisdom team relink --range "${{ github.event.before }}..${{ github.sha }}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WISDOM_SERVER_TOKEN: ${{ secrets.WISDOM_SERVER_TOKEN }}   # this repository only (wisdom server ci)
