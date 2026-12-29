@@ -1,0 +1,23 @@
+# Wisdom team mode: committed, it turns team mode on for everyone; removed, Wisdom is in local mode.
+# A line starting with # is an option: remove the "# " to use it. See docs/team.md.
+version: 1
+repoId: 4c3a172d-8d51-4aba-a89d-2bba8c0ec7ef
+remote: origin              # where sessions and commit records are pushed
+store: wisdom-server        # the team's data goes to our hosted Wisdom server
+server: https://wisdomlayer-team.centralindia.cloudapp.azure.com
+decisions: private/decisions/   # a copy of the decisions that hold (wisdom server decisions sync)
+identity: true              # each pushed session names its recorder's git name and email
+requireGuides: true         # an agent commit needs a guide that passed its check
+keepReferenced: true        # prune keeps sessions a commit record still points to
+# retentionDays: 30         # wisdom team prune removes pushed sessions older than this
+# check: node scan.mjs      # run on each session file before it is pushed; a non-zero exit holds it back
+#                           #   (each person runs it only after: wisdom team trust)
+# guides:                   # how every teammate's guides are written; each person's wisdom.yaml guide settings are ignored
+#   model: claude-haiku-5-5   # the model that writes guides
+#   turns: 30               # how much of the sessions it may read; fewer is cheaper
+#   timeoutSeconds: 150     # give up on one guide after this long
+#   extra: ""               # the team's own instruction, e.g. "Name the tests run."
+#   command: ""             # another writer: reads the prompt on stdin and prints the guide (needs wisdom team trust)
+# filters:                  # read filters for agents (docs/usage.md#filters); --raw always shows an item whole
+#   on: [test-failures]     # run on every open, labelled where they leave something out
+#   files: []               # the team's own filter files (each person runs them only after: wisdom team trust)

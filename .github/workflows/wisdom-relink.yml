@@ -1,0 +1,22 @@
+# Wisdom: after each push to fleet-foundation (a merge included), link the commits GitHub made
+# (squash and rebase merges) to the records of the pull request's commits. See docs/team.md#ci.
+name: wisdom links
+on:
+  push:
+    branches: ["fleet-foundation"]
+permissions:
+  contents: write        # to push Wisdom's link refs (refs/wisdom/...), never a branch
+  pull-requests: read    # to ask which pull request made a commit
+jobs:
+  relink:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      # Pinned: npm's latest may be an older Wisdom without relink. Update it with the team's.
+      - run: npm install -g @wisdomlayer/wisdom@0.14.2
+      - run: wisdom team relink --range "${{ github.event.before }}..${{ github.sha }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
