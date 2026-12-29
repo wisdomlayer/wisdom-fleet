@@ -72,6 +72,7 @@ export default async function fleetExtension(pi: PiApi) {
   });
 
   let session = "";
+  let context = 0; // tokens of the last model call: the session's context size
   pi.on("session_start", async (event, ctx) => {
     session = ctx.sessionManager.getSessionId();
     await post({ hook_event_name: "SessionStart", session_id: session, source: event?.reason ?? "startup", cwd: ctx.cwd });
@@ -86,7 +87,7 @@ export default async function fleetExtension(pi: PiApi) {
   });
   pi.on("tool_result", async (event) => {
     if (event?.parentToolCallId) return;
-    void post({ hook_event_name: event?.isError ? "PostToolUseFailure" : "PostToolUse", session_id: session, tool_name: event?.toolName, tool_input: event?.input ?? {}, tool_use_id: event?.toolCallId });
+    void post({ hook_event_name: event?.isError ? "PostToolUseFailure" : "PostToolUse", session_id: session, tool_name: event?.toolName, tool_input: event?.input ?? {}, tool_use_id: event?.toolCallId, context_tokens: context });
   });
   // A run can end on a provider error (expired key, rate limit) that Pi shows only in its terminal.
   // Keep the last assistant message's text and error, and send them with Stop, as Codex does.
@@ -97,15 +98,16 @@ export default async function fleetExtension(pi: PiApi) {
     lastError = "";
   });
   pi.on("message_end", async (event) => {
-    const m = event?.message as { role?: string; content?: unknown; stopReason?: string; errorMessage?: string } | undefined;
+    const m = event?.message as { role?: string; content?: unknown; stopReason?: string; errorMessage?: string; usage?: { totalTokens?: number } } | undefined;
     if (m?.role !== "assistant") return;
+    if (m.usage?.totalTokens) context = m.usage.totalTokens;
     const text = Array.isArray(m.content) ? m.content.filter((c: { type?: string }) => c?.type === "text").map((c: { text?: string }) => c.text ?? "").join("\n").trim() : "";
     if (text) lastText = text;
     lastError = m.stopReason === "error" ? String(m.errorMessage ?? "the model call failed") : "";
   });
   pi.on("agent_settled", async (event) => {
     await post({
-      hook_event_name: "Stop", session_id: session,
+      hook_event_name: "Stop", session_id: session, context_tokens: context,
       ...(lastText ? { last_assistant_message: lastText } : {}),
       ...(lastError ? { error: lastError } : {}),
       ...(event?.aborted ? { aborted: true } : {}),

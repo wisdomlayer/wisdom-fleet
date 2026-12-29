@@ -16,6 +16,7 @@ import { PKG_DIR } from "./paths.ts";
 import { SeatConnection } from "./seats.ts";
 import { formatStream } from "./stream.ts";
 import * as box from "./sandbox.ts";
+import { parseBudget } from "./budget.ts";
 import type { Fleet } from "./fleet.ts";
 import { approveCandidate, buildCandidate, previewCleanup, previewLand, removeTask } from "./land.ts";
 import type { WorkerReport } from "./checks.ts";
@@ -165,6 +166,7 @@ export function createServer(fleet: Fleet, _token: string, onShutdown?: () => vo
     try {
       if ("sandboxNetwork" in b) box.networkFrom(next("sandboxNetwork"), next("sandboxAllow"));
       if ("intentAfterHours" in b && !/^\d*(\.\d+)?$/.test(String(b.intentAfterHours).trim())) throw new Error("intentAfterHours is a number of hours, or 0 to turn intents off");
+      for (const k of ["workerBudget", "leadBudget"]) if (k in b) parseBudget(b[k]);
       box.resourcesFrom((k) => (k in b ? String(b[k]) : "")); // only the limits being changed
     } catch (e) {
       throw Object.assign(e as Error, { status: 400 });

@@ -213,10 +213,11 @@ function renderDetail(full) {
   }
   const a = t.attempt;
   const live = a && LIVE.includes(a.state);
+  const ctx = contextText(t);
   if (!tabsFor(t).includes(tab)) tab = tabsFor(t)[0];
   const head = isLead(t) ? leadHead(t, a, live) : `
     <h2>${esc(t.title)}</h2>
-    <div class="meta">${esc(t.id)} · ${a ? `attempt ${a.n} · ${esc(a.branch)} · session ${esc(a.session_id.slice(0, 8))} · ${esc(a.state)}` : esc(t.queuedReason || t.status)} · base ${esc(t.base_ref)}@${esc(t.base_commit.slice(0, 8))}</div>
+    <div class="meta">${esc(t.id)} · ${a ? `attempt ${a.n} · ${esc(a.branch)} · session ${esc(a.session_id.slice(0, 8))}${a.continues ? " (continues an earlier one)" : ""} · ${esc(a.state)}${ctx}` : esc(t.queuedReason || t.status)} · base ${esc(t.base_ref)}@${esc(t.base_commit.slice(0, 8))}</div>
     <div class="ctl">
       ${live ? `<button data-do="stop" class="danger">Stop</button>` : ""}
       ${a && (a.state === "exited" || a.state === "stopped") ? `<button data-do="resume">Resume session</button>` : ""}
@@ -265,6 +266,12 @@ function renderDetail(full) {
   if (tab === "evidence" && !full) renderEvidence(false);
 }
 
+const kTokens = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`);
+function contextText(t) {
+  const n = t.attempt?.context_tokens;
+  return n ? ` · context ${kTokens(n)}${t.budget ? ` of ${kTokens(t.budget)}` : ""}` : "";
+}
+
 function leadHead(t, a, live) {
   const s = state.settings;
   const f = state.factory;
@@ -273,7 +280,7 @@ function leadHead(t, a, live) {
     ? `<div class="meta bad">Factory file problem: ${esc(f.error)}</div>`
     : `<div class="meta">Factory ${esc(f.name)}: ${f.personas.map((p) => `<span class="chip" title="${esc(p.summary)}">${esc(p.id)}${p.max ? ` · max ${p.max}` : ""}</span>`).join("")}</div>`;
   const opts = Object.entries(HARNESS_LABEL).map(([id, label]) => `<option value="${id}" ${id === (a?.harness || def) ? "selected" : ""}>${label}</option>`).join("");
-  const meta = a ? `attempt ${a.n} · ${esc(HARNESS_LABEL[a.harness] || a.harness)} · session ${esc(a.session_id.slice(0, 8))} · ${esc(a.state)} · runs in the main checkout, cannot edit files` : "Runs in the main checkout. It can see the fleet, create and stop tasks, read workers' sessions through Wisdom, and answer their questions. It cannot edit files or land work.";
+  const meta = a ? `attempt ${a.n} · ${esc(HARNESS_LABEL[a.harness] || a.harness)} · session ${esc(a.session_id.slice(0, 8))} · ${esc(a.state)}${contextText(t)} · runs in the main checkout, cannot edit files` : "Runs in the main checkout. It can see the fleet, create and stop tasks, read workers' sessions through Wisdom, and answer their questions. It cannot edit files or land work.";
   const form = live
     ? `<button data-do="lead-stop" class="danger">Stop lead</button>`
     : `<span data-leadform><select data-lead="harness">${opts}</select><input data-lead="model" placeholder="model (optional)" value="${esc(t.model || f?.lead.model || "")}" size="14"><input data-lead="goal" placeholder="goal (optional)" size="30"><button data-do="lead-start" class="primary">${a ? "Resume lead" : "Deploy lead"}</button>${a ? `<button data-do="lead-fresh">Fresh session</button>` : ""}</span>`;
@@ -567,6 +574,8 @@ const SETTINGS = [
   ["defaultHarness", "Default harness for new tasks (claude, codex or pi)"],
   ["intentAfterHours", "Hours a session must be quiet before its intent is written (0: never)"],
   ["intentModel", "Model that writes intents (Claude Code runs it)"],
+  ["workerBudget", "Workers' context budget: at this size the work continues in a new session (e.g. 120k; 0: never)"],
+  ["leadBudget", "Lead's context budget (e.g. 200k; 0: never)"],
   ["checkCommand", "Check command (run on the combined commit before landing)"],
   ["setupCommand", "Setup command (run in each new worktree, e.g. npm ci)"],
   ["leadHarness", "Lead's harness (blank: the default harness)"],

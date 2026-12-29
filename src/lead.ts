@@ -15,6 +15,7 @@ import type { Fleet } from "./fleet.ts";
 import type { Interaction, Task } from "./db.ts";
 import { HARNESSES } from "./db.ts";
 import { rosterText } from "./factory.ts";
+import { tokensText } from "./budget.ts";
 import { LEAD_TOOLS } from "./tools.ts";
 import { buildCandidate } from "./land.ts";
 import { cite, forget, knowledgeText, recordedTurns, savePolicy } from "./knowledge.ts";
@@ -59,6 +60,7 @@ export function leadInstructions(fleet: Fleet): string {
     `Stop a worker that is going the wrong way (control_task stop) and retry it with clearer instructions when needed. Use worker_persona when a worker behaves unexpectedly: it shows the instructions, memory and skills that worker loaded.`,
     `The developer's standing decisions are policies (.fleet/policies.md). Follow them instead of asking again. When the developer decides something that should last ("always", "never", "from now on"), or gives the same answer a second time, save it with save_policy: cite every turn of your session where it was discussed (my_turns lists them), and tell the developer in one line. When they change their mind, save the new rule with replaces. A one-time decision is not a policy.`,
     `A session that has been quiet for a while gets an intent: a cited summary by a small model. Start from it (read_intent) before you open an old session, your own earlier ones included. You keep intents right: when one is wrong or misses what matters, check the turns and correct it (write_intent). Workers read intents too; give one a whole session (sessions, in create_task or message_worker) only when its intent is not enough.`,
+    `Every session has a context budget. When one reaches it, the fleet writes its intent and continues in a new session: a worker keeps its task, worktree and persona, and you keep your policies, memory and open tasks. So never rely on a session remembering everything: say in a message to a worker what it needs, and have what should last saved as a policy.`,
     `Workers save what they learn about the project as memories (.fleet/memory.md). Remove one that is wrong with forget.`,
     `Landing is the developer's decision. When work is ready, call prepare_landing: the fleet combines the chosen tasks and checks the combined commit. Then tell the developer the candidate id and the result; they approve it.`,
     `Harnesses available: ${HARNESSES.join(", ")}. Keep your reports to the developer short: what is done, what is verified, what is open, what needs them.`,
@@ -95,7 +97,7 @@ function statusText(fleet: Fleet): string {
   for (const t of tasks) {
     const a = t.attempt;
     lines.push(
-      `${t.id} · ${t.title}${t.persona ? ` · ${t.persona}` : ""} · ${t.harness}${t.model ? ` (${t.model})` : ""} · ${t.group}${a ? ` · attempt ${a.n} ${a.state}${a.last_activity ? ` · ${a.last_activity}` : ""}` : ""}${t.queuedReason ? ` · ${t.queuedReason}` : ""}`,
+      `${t.id} · ${t.title}${t.persona ? ` · ${t.persona}` : ""} · ${t.harness}${t.model ? ` (${t.model})` : ""} · ${t.group}${a ? ` · attempt ${a.n} ${a.state}${a.last_activity ? ` · ${a.last_activity}` : ""}${a.context_tokens ? ` · context ${tokensText(a.context_tokens)}${t.budget ? ` of ${tokensText(t.budget)}` : ""}` : ""}` : ""}${t.queuedReason ? ` · ${t.queuedReason}` : ""}`,
     );
     for (const i of t.open) lines.push(`    open ${describeInteraction(i)}`);
     const rep = t.report?.report as { summary?: string } | undefined;

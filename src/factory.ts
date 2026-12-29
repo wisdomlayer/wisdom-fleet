@@ -11,6 +11,7 @@ import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { isHarness } from "./harness/index.ts";
 import { HARNESSES, type HarnessId } from "./db.ts";
+import { parseBudget } from "./budget.ts";
 
 export const FACTORY_FILE = path.join(".fleet", "factory.yaml");
 
@@ -26,6 +27,8 @@ export type Persona = {
   skills: string[];
   criteria: string[];
   max?: number;
+  /** Context budget in tokens (budget.ts); 0 is none, undefined the setting. */
+  budget?: number;
 };
 
 export type Factory = {
@@ -33,15 +36,15 @@ export type Factory = {
   name: string;
   culture: string;
   cultureFile?: string;
-  lead: { harness?: HarnessId; model?: string; guidance: string };
+  lead: { harness?: HarnessId; model?: string; guidance: string; budget?: number };
   personas: Persona[];
   defaultPersona?: string;
 };
 
 const ID = /^[a-z][a-z0-9-]{0,39}$/;
 const TOP = new Set(["version", "name", "culture", "lead", "personas", "default_persona"]);
-const PERSONA = new Set(["summary", "harness", "model", "guidance", "instructions", "skills", "criteria", "max"]);
-const LEAD = new Set(["harness", "model", "guidance", "instructions"]);
+const PERSONA = new Set(["summary", "harness", "model", "guidance", "instructions", "skills", "criteria", "max", "budget"]);
+const LEAD = new Set(["harness", "model", "guidance", "instructions", "budget"]);
 
 export class FactoryError extends Error {}
 
@@ -83,6 +86,15 @@ function harnessOf(v: unknown, where: string): HarnessId | undefined {
   if (h === undefined) return undefined;
   if (!isHarness(h)) throw new FactoryError(`${where}: unknown harness "${h}" (use ${HARNESSES.join(", ")})`);
   return h;
+}
+
+function budgetOf(v: unknown, where: string): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  try {
+    return parseBudget(v);
+  } catch (e) {
+    throw new FactoryError(`${where}: ${(e as Error).message}`);
+  }
 }
 
 function guidanceOf(repo: string, base: string, o: Record<string, unknown>, where: string): { guidance: string; files: string[] } {
@@ -127,7 +139,7 @@ export function parseFactory(repo: string, source: string, file = path.join(repo
   const leadIn = (d.lead ?? {}) as Record<string, unknown>;
   if (typeof leadIn !== "object" || Array.isArray(leadIn)) throw new FactoryError("lead: expected a mapping");
   unknownKeys(leadIn, LEAD, "lead");
-  const lead = { harness: harnessOf(leadIn.harness, "lead.harness"), model: text(leadIn.model, "lead.model"), guidance: guidanceOf(repo, base, leadIn, "lead").guidance };
+  const lead = { harness: harnessOf(leadIn.harness, "lead.harness"), model: text(leadIn.model, "lead.model"), guidance: guidanceOf(repo, base, leadIn, "lead").guidance, budget: budgetOf(leadIn.budget, "lead.budget") };
 
   const personasIn = d.personas ?? {};
   if (typeof personasIn !== "object" || Array.isArray(personasIn)) throw new FactoryError("personas: expected a mapping of persona ids (implementer: {...}, reviewer: {...})");
@@ -154,7 +166,7 @@ export function parseFactory(repo: string, source: string, file = path.join(repo
     }
     personas.push({
       id, summary, harness: harnessOf(p.harness, `${where}.harness`), model: text(p.model, `${where}.model`),
-      guidance: g.guidance, guidanceFiles: g.files, skills, criteria: strings(p.criteria, `${where}.criteria`), max,
+      guidance: g.guidance, guidanceFiles: g.files, skills, criteria: strings(p.criteria, `${where}.criteria`), max, budget: budgetOf(p.budget, `${where}.budget`),
     });
   }
   const defaultPersona = text(d.default_persona, "default_persona");
@@ -210,6 +222,7 @@ personas:
     criteria:
       - The project's tests pass after the last edit
     max: 2
+    # budget: 120k   (context size at which its work continues in a new session)
 
   tester:
     summary: Writes and fixes tests for a given change; changes no product code

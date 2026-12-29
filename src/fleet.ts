@@ -22,7 +22,7 @@ import { Db, now, shortId, type Attempt, type HarnessId, type Interaction, type 
 import * as g from "./git.ts";
 import { type RepoPaths } from "./paths.ts";
 import { killTree, launchSeat, pidAlive, readSeatInfo, SeatConnection } from "./seats.ts";
-import { sessionEvidence } from "./wisdom.ts";
+import { sessionEvidence, type SessionEvidence } from "./wisdom.ts";
 import { claimsCheck, staleCheck, DEFAULT_CHECK_PATTERN, type WorkerReport } from "./checks.ts";
 import { adapterFor, isHarness } from "./harness/index.ts";
 import { codexHookStatus, hookFlags } from "./harness/codex.ts";
@@ -34,6 +34,7 @@ import { onPath } from "./harness/util.ts";
 import type { SeatLaunch } from "./harness/types.ts";
 import { lastTurn } from "./stream.ts";
 import { Intents } from "./intents.ts";
+import { afterHandover, contextTokens, leadHandover, MAX_CUTS, OVER, parseBudget, tokensText, TOO_SMALL, workerHandover } from "./budget.ts";
 import * as knowledge from "./knowledge.ts";
 import { loadFactory, personaOf, rosterText, type Factory, type Persona } from "./factory.ts";
 
@@ -76,6 +77,8 @@ export const DEFAULTS: Record<string, string> = {
   sandboxPids: "", // e.g. 512
   intentAfterHours: "5", // a session quiet this long gets its intent written; 0 turns it off
   intentModel: "claude-haiku-5-5",
+  workerBudget: "120k", // context size at which a session is continued in a new one; 0: never
+  leadBudget: "200k",
   checkCommand: "",
   setupCommand: "",
 };
@@ -145,6 +148,11 @@ export class Fleet extends EventEmitter {
   private waiters = new Map<string, Set<() => void>>();
   private delivering = new Set<string>();
   private scheduling = false;
+  /** How long the lead's terminal must be still before its full session is replaced. Shorter in tests. */
+  leadSwapQuietMs = 10_000;
+  /** Attempts whose session is being continued in a new one, and those where that failed: they go on until their next turn ends. */
+  private handing = new Set<string>();
+  private keepSession = new Set<string>();
 
   constructor(o: FleetOptions) {
     super();
@@ -310,9 +318,9 @@ export class Fleet extends EventEmitter {
 
   // --------------------------------------------------------------- attempts
 
-  private async startAttempt(task: Task, opts: { fresh: boolean; firstMessage?: string }): Promise<Attempt> {
+  private async startAttempt(task: Task, opts: { fresh: boolean; firstMessage?: string; continues?: string }): Promise<Attempt> {
     const prev = task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
-    if (prev && LIVE.includes(prev.state)) throw new Error(`task ${task.id} already has a live attempt (${prev.id})`);
+    if (prev && LIVE.includes(prev.state) && prev.id !== opts.continues) throw new Error(`task ${task.id} already has a live attempt (${prev.id})`);
     const adapter = adapterFor(task.harness);
     const n = this.db.attemptsFor(task.id).length + 1;
     const id = shortId("a");
@@ -337,12 +345,13 @@ export class Fleet extends EventEmitter {
     // Bind the attempt to its worktree, branch and session before anything runs.
     // Workers run in a container when a sandbox runtime is set; the lead never does (it only reads).
     const sandbox = task.role === "worker" ? box.runtimeFrom(this.setting("sandbox")) : null;
-    this.db.insertAttempt({ id, task_id: task.id, n, worktree, branch, session_id: sessionId, state: "starting", harness: task.harness, sandbox });
+    this.db.insertAttempt({ id, task_id: task.id, n, worktree, branch, session_id: sessionId, state: "starting", harness: task.harness, sandbox, continues: opts.continues });
     this.db.updateTask(task.id, { current_attempt: id, status: "active" });
-    this.log(id, "attempt.created", { task: task.id, n, worktree, branch, sessionId, harness: task.harness, fresh: opts.fresh });
+    this.log(id, "attempt.created", { task: task.id, n, worktree, branch, sessionId, harness: task.harness, fresh: opts.fresh, continues: opts.continues });
 
-    const first = task.role === "lead" ? opts.firstMessage : this.initialPrompt(task, n > 1 && !!prev);
-    if (first) this.db.insertMessage(id, first, task.role === "lead" ? "developer" : task.created_by === "lead" ? "lead" : "developer");
+    const first = opts.firstMessage ?? (task.role === "lead" ? undefined : this.initialPrompt(task, n > 1 && !!prev));
+    if (first) this.db.insertMessage(id, first, opts.continues ? "fleet" : task.role === "lead" ? "developer" : task.created_by === "lead" ? "lead" : "developer");
+    if (opts.continues) this.db.movePending(opts.continues, id);
 
     if (task.role === "lead") {
       await this.launch(id, { resume: false });
@@ -573,23 +582,26 @@ export class Fleet extends EventEmitter {
     const unconfirmed: string[] = [];
     for (const m of this.db.messagesFor(attemptId)) {
       if (m.state !== "sent") continue;
-      if (out.finished) this.db.updateMessage(m.id, "accepted");
+      if (out.finished || a.cut) this.db.updateMessage(m.id, "accepted"); // a cut turn had run tools
       else {
         this.db.updateMessage(m.id, "uncertain");
         unconfirmed.push(m.id);
       }
     }
-    const failed = out.error ?? (code !== 0 ? errTail.split(/\r?\n/).filter(Boolean).slice(-3).join(" ").slice(0, 300) || `exit code ${code}` : null);
+    const failed = a.cut ? null : out.error ?? (code !== 0 ? errTail.split(/\r?\n/).filter(Boolean).slice(-3).join(" ").slice(0, 300) || `exit code ${code}` : null);
     const wasLive = LIVE.includes(a.state);
     if (wasLive) {
       this.db.updateAttempt(attemptId, {
         state: "idle", exit_code: code, last_event_at: now(),
-        last_activity: failed ? `turn failed: ${failed}` : out.finished ? "turn finished" : `turn ended (exit ${code})`,
+        last_activity: a.cut ? "stopped in the middle of a turn: over its context budget" : failed ? `turn failed: ${failed}` : out.finished ? "turn finished" : `turn ended (exit ${code})`,
       });
     } else this.db.updateAttempt(attemptId, { exit_code: code });
     this.cancelInteractions(attemptId, "the turn ended");
     this.log(attemptId, "turn.ended", { code, finished: out.finished, error: failed ?? undefined });
-    if (wasLive && task.role === "worker") {
+    this.keepSession.delete(attemptId);
+    // Over its budget: the session is done. Its intent is written now, while a message may still be far off.
+    if (wasLive && this.sessionFull(this.db.getAttempt(attemptId)!)) void this.intents.write(this.db.getAttempt(attemptId)!, { onlyNewTurns: true }).catch(() => {});
+    if (wasLive && task.role === "worker" && !a.cut) {
       if (unconfirmed.length) this.notifyLead(`${task.id} (${task.title}): its turn ended before it took your message${failed ? ` (${failed})` : ""}. Send it again with message_worker when the cause is fixed.`);
       else if (!live?.stopSeen) {
         // No Stop hook was heard (hooks may not run): say what the stream shows.
@@ -666,7 +678,7 @@ export class Fleet extends EventEmitter {
     const a = this.db.getAttempt(attemptId)!;
     const task = this.db.getTask(a.task_id)!;
     if (task.role === "lead") throw new Error("the lead saves policies (save_policy); workers save memories");
-    const told = this.db.messagesFor(attemptId).filter((m) => m.source === "lead" && m.state !== "pending" && m.state !== "cancelled" && m.instructed_by).at(-1);
+    const told = this.chain(a).flatMap((x) => this.db.messagesFor(x.id)).filter((m) => m.source === "lead" && m.state !== "pending" && m.state !== "cancelled" && m.instructed_by).at(-1);
     const by = told?.instructed_by ?? task.instructed_by;
     const learned = `${await this.turnOf(attemptId)} (${task.persona ?? a.harness}, task ${task.id})`;
     const m = knowledge.addMemory(this.repo, { text: fact, learned, instructedBy: by ? `lead ${by}` : "not recorded" });
@@ -702,11 +714,13 @@ export class Fleet extends EventEmitter {
       this.db.updateMessage(firstMessageId, "sent");
       this.log(attemptId, "message.sent", { id: firstMessageId, via: "command line" });
     }
-    const info = await launchSeat(seatDir, { command: seat.command, args: seat.args, cwd: attempt.worktree, env: seat.env, cols: 120, rows: 36 });
+    // Before the launch: a fast agent's first hook can arrive before launchSeat returns.
     this.db.updateAttempt(attemptId, {
-      state: "starting", seat_port: info.port, seat_token: info.token, seat_pid: info.pid, exit_code: null, ended_at: null, last_event_at: now(),
+      state: "starting", exit_code: null, ended_at: null, last_event_at: now(),
       last_activity: firstPrompt ? "starting with its first message" : "starting",
     });
+    const info = await launchSeat(seatDir, { command: seat.command, args: seat.args, cwd: attempt.worktree, env: seat.env, cols: 120, rows: 36 });
+    this.db.updateAttempt(attemptId, { seat_port: info.port, seat_token: info.token, seat_pid: info.pid });
     this.log(attemptId, resume ? "seat.resumed" : "seat.launched", { port: info.port, pid: info.pid, harness: attempt.harness, notes: seat.notes });
     await this.connect(attemptId);
     const live = this.seats.get(attemptId);
@@ -726,6 +740,7 @@ export class Fleet extends EventEmitter {
           this.changed("interaction");
         }
       }, STARTUP_TIMEOUT_MS);
+      live.startupTimer.unref();
     }
     if (attempt.harness === "codex" && !rt && this.setting("codexHookTrust") !== "bypass") void this.checkCodexHooks(attemptId, attempt.worktree);
   }
@@ -805,6 +820,7 @@ export class Fleet extends EventEmitter {
     const task = this.db.getTask(a.task_id);
     if (task?.role === "worker" && wasRunning && !a.reported) this.notifyLead(`${task.id} (${task.title}): its agent process ended (exit ${code}) before it reported. control_task resume continues its session.`);
     this.changed("attempt");
+    if (a.cut && wasRunning && task?.role === "lead") void this.handoff(attemptId);
     void this.schedule();
   }
 
@@ -845,7 +861,9 @@ export class Fleet extends EventEmitter {
       // Only an idle worker takes its next turn: "starting" is the first turn's setup, launched by startAttempt.
       if (a.state !== "idle" || this.seats.has(a.id) || this.delivering.has(a.id)) continue;
       if (this.db.openInteractions(a.id).length) continue;
-      if (this.db.messagesFor(a.id).some((m) => m.state === "pending")) this.runTurn(a.id).catch(() => {});
+      if (!this.db.messagesFor(a.id).some((m) => m.state === "pending")) continue;
+      if (this.sessionFull(a)) void this.handoff(a.id);
+      else this.runTurn(a.id).catch(() => {});
     }
     for (const [attemptId, live] of this.seats) {
       const a = this.db.getAttempt(attemptId);
@@ -860,6 +878,11 @@ export class Fleet extends EventEmitter {
       if (!live.sessionStarted || a.state !== "idle") continue;
       if (Date.now() - live.lastOutput < READY_QUIET_MS) continue;
       if (this.db.openInteractions(attemptId).length) continue;
+      if (this.sessionFull(a)) {
+        // The old session stays usable until its terminal is still: the developer may be typing there.
+        if (Date.now() - live.lastOutput >= this.leadSwapQuietMs) void this.handoff(attemptId);
+        continue;
+      }
       const next = this.db.messagesFor(attemptId).find((m) => m.state === "pending");
       if (next && !this.delivering.has(attemptId)) void this.deliver(attemptId, next.id, next.text, next.source);
     }
@@ -887,7 +910,7 @@ export class Fleet extends EventEmitter {
           this.log(attemptId, "message.uncertain", { id: messageId });
           this.changed("message");
         }
-      }, ACCEPT_TIMEOUT_MS);
+      }, ACCEPT_TIMEOUT_MS).unref();
     } finally {
       this.delivering.delete(attemptId);
     }
@@ -995,9 +1018,167 @@ export class Fleet extends EventEmitter {
       case "SessionEnd":
         break;
     }
+    if (name === "Stop" && !headless) this.keepSession.delete(attemptId);
+    if (current && (name === "PostToolUse" || name === "PostToolUseFailure" || name === "Stop")) this.measureContext(attemptId, event);
     this.log(attemptId, `hook.${name}`, { tool: toolName || undefined, toolUseId: toolUseId || undefined });
     this.changed("hook");
     return result;
+  }
+
+  // ---------------------------------------------------------------- budgets
+
+  /** The context budget of a task's sessions, in tokens; 0 is none. */
+  budgetFor(task: Task): number {
+    try {
+      const f = this.factory();
+      const own = task.role === "lead" ? f?.lead.budget : personaOf(f, task.persona)?.budget;
+      return own ?? parseBudget(this.setting(task.role === "lead" ? "leadBudget" : "workerBudget"));
+    } catch {
+      return 0; // a broken factory or setting is reported where it is used, not here
+    }
+  }
+
+  /** The attempt with those whose sessions it continues, oldest first. */
+  chain(a: Attempt): Attempt[] {
+    const out = [a];
+    while (out[0].continues) {
+      const before = this.db.getAttempt(out[0].continues);
+      if (!before) break;
+      out.unshift(before);
+    }
+    return out;
+  }
+
+  /** Whether this session has reached its budget, so that its next message belongs in a new one. */
+  sessionFull(a: Attempt): boolean {
+    if (a.cut) return true;
+    if (this.keepSession.has(a.id) || !a.context_tokens) return false;
+    const budget = this.budgetFor(this.db.getTask(a.task_id)!);
+    return budget > 0 && a.context_tokens >= budget && (a.context_first ?? 0) < budget * TOO_SMALL;
+  }
+
+  /** Reads the session's context size after a tool call or a turn, and stops a turn that is far over budget. */
+  private measureContext(attemptId: string, event: Record<string, unknown>) {
+    const a = this.db.getAttempt(attemptId)!;
+    const task = this.db.getTask(a.task_id)!;
+    let tokens: number | null = typeof event.context_tokens === "number" && event.context_tokens > 0 ? event.context_tokens : null;
+    let file = typeof event.transcript_path === "string" ? event.transcript_path : "";
+    if (a.sandbox && file.startsWith(`${box.IN.home}/`)) file = path.join(this.paths.seats, a.id, "home", file.slice(box.IN.home.length + 1));
+    if (!tokens && file.endsWith(".jsonl")) tokens = contextTokens(a.harness, tailOf(file, 1024 * 1024));
+    if (!tokens) return;
+    // The first size says whether the budget leaves room to work. One first seen later in a session says nothing.
+    const first = a.context_first ?? (a.turns <= 1 ? tokens : 0);
+    this.db.updateAttempt(attemptId, { context_tokens: tokens, context_first: first });
+    const budget = this.budgetFor(task);
+    if (!budget) return;
+    if (first >= budget * TOO_SMALL) {
+      if (a.context_first === null) {
+        this.log(attemptId, "budget.too_small", { budget, first });
+        this.notifyLead(`${task.role === "lead" ? "Your own" : `${task.id} (${task.title}): its`} context budget (${tokensText(budget)}) is too small: the session starts at ${tokensText(first)}, so the budget is not applied. Tell the developer to raise it.`);
+      }
+      return;
+    }
+    if (event.hook_event_name !== "Stop" && tokens >= budget * OVER && !this.keepSession.has(attemptId)) this.cutTurn(attemptId, tokens, budget);
+  }
+
+  /** Stops a running turn that is far over its budget. Its session continues in a new one. */
+  private cutTurn(attemptId: string, tokens: number, budget: number) {
+    const a = this.db.getAttempt(attemptId)!;
+    const live = this.seats.get(attemptId);
+    // Someone is answering it, or its host is not reachable just now: the next tool call decides again.
+    if (a.cut || !live?.conn?.open || this.db.openInteractions(attemptId).length) return;
+    const task = this.db.getTask(a.task_id)!;
+    this.db.updateAttempt(attemptId, { cut: 1 });
+    this.log(attemptId, "budget.cut", { tokens, budget });
+    if (task.role === "worker" && !a.reported) {
+      // How many sessions in a row were cut since the lead last said something.
+      let cuts = 0;
+      for (const x of this.chain(this.db.getAttempt(attemptId)!).reverse()) {
+        if (!x.cut) break;
+        cuts++;
+        if (this.db.messagesFor(x.id).some((m) => m.source === "lead")) break;
+      }
+      if (cuts < MAX_CUTS) this.db.insertMessage(attemptId, "Continue the task from where the earlier session stopped.", "fleet");
+      else this.notifyLead(`${task.id} (${task.title}) was stopped: ${cuts} sessions in a row went far over their context budget (${tokensText(budget)}) in one turn. Look at its work, then send it a smaller next step with message_worker, or split the task.`);
+    }
+    this.endSeat(a);
+    this.changed("budget");
+  }
+
+  /**
+   * Continues a full session in a new one: writes its intent, then starts a new attempt in the same
+   * worktree whose first message is the handover, followed by whatever was waiting for the old one.
+   */
+  async handoff(attemptId: string): Promise<void> {
+    const a = this.db.getAttempt(attemptId)!;
+    const task = this.db.getTask(a.task_id)!;
+    if (this.handing.has(a.id) || task.current_attempt !== a.id) return;
+    this.handing.add(a.id);
+    const lead = task.role === "lead";
+    try {
+      const wasLive = LIVE.includes(a.state);
+      this.db.updateAttempt(a.id, { last_activity: "context budget reached: preparing a new session" });
+      this.changed("budget");
+      let intent: string;
+      try {
+        const row = await this.intents.write(a, { onlyNewTurns: true });
+        // The developer went on with the lead meanwhile: write again after that turn.
+        const cur = this.db.getAttempt(a.id)!;
+        if (lead && wasLive && row.covers_event_at < (cur.last_event_at ?? "")) return;
+        intent = await this.intents.read(a.session_id);
+      } catch (e) {
+        intent = `(The fleet could not summarize it: ${(e as Error).message.slice(0, 300)}. Read what you need of session ${a.session_id} yourself with ${lead ? "wisdom glance" : "read_session"}.)`;
+      }
+      const said = lead ? (await knowledge.recordedTurns(this.repo, a.session_id).catch(() => null)) ?? [] : [];
+      const cur = this.db.getAttempt(a.id)!;
+      // Stopped, retried, or busy again since.
+      if (!this.handing.has(a.id) || this.db.getTask(task.id)!.current_attempt !== a.id || cur.state === "working" || (wasLive && cur.state !== "idle")) return;
+      if (lead && this.db.openInteractions(a.id).length) return;
+      if (!(await g.worktreeExists(a.worktree))) throw new Error(`the worktree ${a.worktree} is gone`);
+
+      const from = { from: a, intent, cut: !!cur.cut };
+      const text = lead
+        ? leadHandover({
+            ...from,
+            said: said.map((t) => afterHandover(t.input)).filter((s) => s && !s.startsWith("[fleet]") && !s.startsWith("<")).slice(-5).map((s) => (s.length > 800 ? `${s.slice(0, 800)}…` : s)),
+            tasks: this.board().tasks.filter((t) => t.status === "queued" || t.status === "active"),
+          })
+        : workerHandover({
+            ...from,
+            taskText: this.initialPrompt(task, false),
+            told: this.chain(a).flatMap((x) => this.db.messagesFor(x.id)).filter((m) => m.source === "lead" && ["accepted", "uncertain"].includes(m.state) && !m.text.startsWith(task.prompt)),
+            reported: (this.db.latestReport(a.id)?.report as WorkerReport | undefined)?.summary ?? null,
+          });
+      if (lead && LIVE.includes(cur.state)) this.endSeat(a);
+      this.log(a.id, "budget.handoff", { tokens: a.context_tokens, cut: !!cur.cut });
+      try {
+        await this.startAttempt(this.db.getTask(task.id)!, { fresh: false, firstMessage: text, continues: a.id });
+      } finally {
+        this.stopSandbox(a);
+      }
+    } catch (e) {
+      const error = String(e).slice(0, 300);
+      this.log(a.id, "budget.handoff_failed", { error });
+      const now_ = this.db.getTask(task.id)!.current_attempt;
+      if (now_ === a.id) {
+        // Better one long session than none: it goes on, and the next turn's end tries again.
+        this.keepSession.add(a.id);
+        this.db.updateAttempt(a.id, { cut: 0 });
+      }
+      this.notifyLead(`${lead ? "Your session" : `${task.id} (${task.title})`} reached its context budget, but a new session could not start: ${error}. ${now_ === a.id ? "The earlier session goes on." : "control_task resume tries again."}`);
+    } finally {
+      this.handing.delete(a.id);
+      this.changed("budget");
+    }
+  }
+
+  /** Ends an agent's process, and its process tree if the seat host is still there shortly after (ours only). */
+  private endSeat(a: Attempt) {
+    this.seats.get(a.id)?.conn?.kill();
+    const pid = a.seat_pid;
+    setTimeout(() => {
+      if (pid && this.db.getAttempt(a.id)?.seat_pid === pid && pidAlive(pid)) killTree(pid);
+    }, 4000);
   }
 
   // ----------------------------------------------------------- interactions
@@ -1138,7 +1319,7 @@ export class Fleet extends EventEmitter {
   /** A notice for the lead, typed when it is free. Notices that arrive together are sent as one message. */
   notifyLead(text: string) {
     const a = this.leadAttempt();
-    if (!a || !LIVE.includes(a.state)) return;
+    if (!a || (!LIVE.includes(a.state) && !this.handing.has(a.id))) return; // one being replaced hands its messages on
     const line = notice(text);
     if (!this.db.appendToPendingNotice(a.id, line)) this.db.insertMessage(a.id, line, "fleet");
     this.log(a.id, "lead.notice", { text });
@@ -1250,19 +1431,14 @@ export class Fleet extends EventEmitter {
 
   async stop(taskOrAttempt: string) {
     const a = this.resolveAttempt(taskOrAttempt);
-    if (!LIVE.includes(a.state)) return a;
+    const handing = this.handing.delete(a.id); // a handoff under way sees this and gives up
+    if (!LIVE.includes(a.state) && !handing) return a;
     this.db.updateAttempt(a.id, { state: "stopped", ended_at: now() });
     this.cancelInteractions(a.id, "stopped");
     for (const m of this.db.messagesFor(a.id)) if (m.state === "pending") this.db.updateMessage(m.id, "cancelled");
-    const live = this.seats.get(a.id);
-    live?.conn?.kill();
+    this.endSeat(a);
     this.stopSandbox(a); // ends everything the agent started inside; its container and files are kept for a resume
     if (this.isHeadless(a)) this.snapshotPersonaSafe(a.id, "exit");
-    // Confirm: if the seat host is still there shortly after, end its process tree (ours only).
-    setTimeout(() => {
-      const cur = this.db.getAttempt(a.id);
-      if (cur?.seat_pid && pidAlive(cur.seat_pid)) killTree(cur.seat_pid);
-    }, 4000);
     this.log(a.id, "attempt.stopped", {});
     this.changed("attempt");
     void this.schedule();
@@ -1271,16 +1447,23 @@ export class Fleet extends EventEmitter {
 
   async resume(taskOrAttempt: string) {
     const a = this.resolveAttempt(taskOrAttempt);
-    if (LIVE.includes(a.state)) return a;
+    if (LIVE.includes(a.state) || this.handing.has(a.id)) return a;
     if (a.state === "superseded") throw new Error("this attempt was replaced; resume the task's current attempt");
     if (!(await g.worktreeExists(a.worktree))) throw new Error(`the worktree ${a.worktree} is gone`);
     if (this.isHeadless(a)) {
+      // An attempt whose first turn never started still has its first messages to take.
+      if (!fs.existsSync(this.streamFile(a.id))) for (const m of this.db.messagesFor(a.id)) if (m.state === "uncertain") this.db.updateMessage(m.id, "pending");
       // Its next turn resumes the same session. With nothing waiting, it continues where it stopped.
       if (!this.db.messagesFor(a.id).some((m) => m.state === "pending")) this.db.insertMessage(a.id, "Continue your task from where you stopped. Check the worktree's current state first.", "fleet");
       this.db.updateAttempt(a.id, { state: "idle", ended_at: null, last_activity: "resumed" });
       this.log(a.id, "attempt.resumed", {});
       this.changed("attempt");
       return this.db.getAttempt(a.id)!;
+    }
+    if (this.sessionFull(a)) {
+      await this.handoff(a.id);
+      const next = this.leadAttempt()!;
+      if (next.id !== a.id) return next;
     }
     this.seats.set(a.id, { conn: null, sessionStarted: false, lastOutput: Date.now(), reconnecting: false });
     await this.launch(a.id, { resume: true });
@@ -1347,17 +1530,43 @@ export class Fleet extends EventEmitter {
     return { ...(await g.fullDiff(a.worktree, task.base_commit)), missing: false };
   }
 
+  /**
+   * What Wisdom recorded for an attempt. When its work ran over several sessions, their turns are counted
+   * through in order, and `note` says which numbers belong to which session.
+   */
+  private async evidence(a: Attempt): Promise<{ ev: SessionEvidence; note: string }> {
+    const evs = await Promise.all(this.chain(a).map((x) => sessionEvidence(this.repo, x.session_id)));
+    if (evs.length === 1) return { ev: evs[0], note: "" };
+    const last = evs.at(-1)!;
+    const merged: SessionEvidence = { ...last, found: evs.some((e) => e.found), turns: [], gaps: [] };
+    const parts: string[] = [];
+    let at = 0;
+    for (const [i, e] of evs.entries()) {
+      const id = knowledge.shortSession(e.sessionId);
+      merged.gaps.push(...(e.found ? e.gaps.map((x) => `${id}: ${x}`) : [`session ${id} is not recorded`]));
+      if (!e.turns.length) continue;
+      const first = at + 1;
+      for (const [k, t] of e.turns.entries()) {
+        const n = ++at;
+        merged.turns.push({ n, input: i && !k ? afterHandover(t.input) : t.input, calls: t.calls.map((c) => ({ ...c, turn: n })), patches: t.patches.map((p) => ({ ...p, turn: n })) });
+      }
+      parts.push(`t${first}-t${at} are session ${id}`);
+    }
+    return { ev: merged, note: ` Turns are counted over the task's ${evs.length} sessions: ${parts.join(", ")}.` };
+  }
+
   /** Runs the Wisdom evidence checks for an attempt and stores them against the current revision. */
   async verify(taskOrAttempt: string) {
     const a = this.workerAttempt(taskOrAttempt);
     const task = this.db.getTask(a.task_id)!;
     const revision = await this.revision(a);
-    const ev = await sessionEvidence(this.repo, a.session_id);
+    const { ev, note } = await this.evidence(a);
     const checkCommand = this.setting("checkCommand") || null;
     const stale = staleCheck(ev, { pattern: DEFAULT_CHECK_PATTERN, checkCommand });
     const d = await this.diff(a.id);
     const report = this.db.latestReport(a.id)?.report as WorkerReport | undefined;
     const claims = claimsCheck({ criteria: task.criteria, report: report ?? null, evidence: ev, diffFiles: d.files.map((f) => f.path), firstPrompt: task.prompt, checkCommand });
+    if (note) stale.summary += note;
     this.db.insertCheck(a.id, "tests_cover_last_edit", stale.verdict, stale, revision);
     this.db.insertCheck(a.id, "claims_vs_evidence", claims.verdict, claims, revision);
     this.log(a.id, "verified", { stale: stale.verdict, claims: claims.verdict, revision });
@@ -1388,6 +1597,7 @@ export class Fleet extends EventEmitter {
       queuedReason: this.queuedReason(t),
       attempt: a ? { ...a, seat_token: undefined, connected: !!this.seats.get(a.id)?.conn?.open, headless: t.role === "worker" } : null,
       attempts: this.db.attemptsFor(t.id).length,
+      budget: this.budgetFor(t),
       open,
       messages: messages.filter((m) => m.state !== "accepted").slice(-5),
       report: a ? this.db.latestReport(a.id) ?? null : null,

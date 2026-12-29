@@ -355,7 +355,9 @@ export class Intents {
     if (!ref) throw new Error("which session? Give its id");
     const target = this.attempt(ref).session_id;
     const mine = this.fleet.db.getAttempt(attemptId)!;
-    if (target !== mine.session_id && !this.fleet.db.getTask(mine.task_id)!.sessions.includes(target)) {
+    // Its own earlier sessions of this task are its own work.
+    const own = this.fleet.db.attemptsFor(mine.task_id).some((a) => a.session_id === target);
+    if (!own && !this.fleet.db.getTask(mine.task_id)!.sessions.includes(target)) {
       throw new Error(`the lead has not given you session ${shortSession(target)} in full. Use read_intent; if that is not enough, ask for the session with ask_human and say what you need from it.`);
     }
     const pos = typeof args.position === "string" ? args.position.trim() : "";

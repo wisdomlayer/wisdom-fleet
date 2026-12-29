@@ -59,6 +59,7 @@ personas:
     skills: [skills/house-style]           # folders with a SKILL.md
     criteria: [The project's tests pass after the last edit]   # added to every task it gets
     max: 2                       # at most this many at once, within maxParallel
+    budget: 90k                  # context size at which its work moves to a new session
   reviewer:
     summary: Reviews another task's diff; changes nothing
     instructions: You review. Do not edit files.
@@ -138,6 +139,31 @@ Skip:
 
 `fleet intent` lists them, `fleet intent <task|session>` shows one, and `--write` writes it now. The
 board has an **Intent** tab.
+
+## Context budgets: long work moves to a new session
+
+A model gets slower, dearer and more forgetful as its context fills. Each session therefore has a budget:
+120k tokens for a worker, 200k for the lead. It measures how full the context is after the latest model
+call, not how many tokens were spent in all.
+
+- **At the budget** the agent finishes its turn. That session is then done, and its intent is written at
+  once. Its next message starts a new session with the same persona, task and worktree. The new session
+  first reads a handover: the task, what the lead said so far, the intent and the state of the work.
+- **25% over it**, a turn that is still running is stopped after its current tool call, and a new session
+  goes on by itself. After three such stops in a row the worker waits and the lead is told.
+- **The lead** moves too, once its turn is over and its terminal has been still for 10 seconds. The new
+  one starts with the intent, your last messages and the open tasks, and tells you in one line. Text
+  you typed in its terminal but did not send is lost.
+
+Set them with `fleet config workerBudget 90k` and `fleet config leadBudget 300k`, or per persona with
+`budget: 90k` in the factory (also under `lead:`). `0` means no budget. `fleet status` and the board show
+`context 43k of 120k`.
+
+- Writing the intent is a model run (`intentModel`) on your Claude account, also when `intentAfterHours`
+  is 0. If it fails, the new session starts without a summary and is told where to read.
+- A budget too close to what a session needs just to start (over 75% of it) is not applied; the lead is told.
+- If a harness compacts its context by itself before the budget, the size drops and the session goes on.
+- The checks count edits and tests over all of a task's sessions.
 
 ## Persona: what shapes each agent's decisions
 
@@ -305,6 +331,7 @@ State lives in `~/.wisdom-fleet/<repo>-<hash>/` (database, worktrees, seat logs)
 | `src/sandbox.ts`, `src/egress-proxy.ts` | Containers, mounts, network modes, limits, and the allowlist proxy |
 | `src/harness/` | One adapter per harness (Claude Code, Codex, Pi) and the Pi extension |
 | `src/lead.ts`, `src/tools.ts` | The lead's instructions and tools; workers' instructions |
+| `src/budget.ts` | Context budgets: reads a session's context size and writes the handover to its next session |
 | `src/factory.ts` | Reads and checks `.fleet/factory.yaml`: the lead, the culture and the personas |
 | `src/intents.ts` | Writes, checks and serves the cited summaries of quiet sessions |
 | `src/knowledge.ts` | Reads and edits `.fleet/policies.md` and `.fleet/memory.md`, and checks the turns they cite |

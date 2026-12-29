@@ -57,6 +57,13 @@ export type Attempt = {
   sandbox: string | null;
   state: AttemptState;
   turns: number;
+  /** The session's context size after its last model call seen, and after its first (see budget.ts). */
+  context_tokens: number | null;
+  context_first: number | null;
+  /** 1 when a turn was stopped because the context was far over its budget. */
+  cut: number;
+  /** The attempt whose session this one continues, when that session reached its budget. */
+  continues: string | null;
   seat_port: number | null;
   seat_token: string | null;
   seat_pid: number | null;
@@ -207,6 +214,10 @@ const COLUMNS: [table: string, column: string, definition: string][] = [
   ["tasks", "instructed_by", "text"],
   ["messages", "instructed_by", "text"],
   ["tasks", "sessions", "text not null default '[]'"],
+  ["attempts", "context_tokens", "integer"],
+  ["attempts", "context_first", "integer"],
+  ["attempts", "cut", "integer not null default 0"],
+  ["attempts", "continues", "text"],
 ];
 
 export function now(): string {
@@ -283,10 +294,10 @@ export class Db {
   }
 
   // ---- attempts ----
-  insertAttempt(a: Pick<Attempt, "id" | "task_id" | "n" | "worktree" | "branch" | "session_id" | "state" | "harness"> & { sandbox?: string | null }) {
+  insertAttempt(a: Pick<Attempt, "id" | "task_id" | "n" | "worktree" | "branch" | "session_id" | "state" | "harness"> & { sandbox?: string | null; continues?: string | null }) {
     this.raw
-      .prepare("insert into attempts (id, task_id, n, worktree, branch, session_id, state, harness, sandbox, started_at) values (?,?,?,?,?,?,?,?,?,?)")
-      .run(a.id, a.task_id, a.n, a.worktree, a.branch, a.session_id, a.state, a.harness, a.sandbox ?? null, now());
+      .prepare("insert into attempts (id, task_id, n, worktree, branch, session_id, state, harness, sandbox, continues, started_at) values (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(a.id, a.task_id, a.n, a.worktree, a.branch, a.session_id, a.state, a.harness, a.sandbox ?? null, a.continues ?? null, now());
   }
   setTaskSessions(id: string, sessions: string[]) {
     this.raw.prepare("update tasks set sessions = ? where id = ?").run(JSON.stringify(sessions), id);
@@ -383,6 +394,11 @@ export class Db {
   }
   messagesFor(attemptId: string): Message[] {
     return this.raw.prepare("select * from messages where attempt_id = ? order by created_at").all(attemptId) as Message[];
+  }
+  /** Moves the messages an attempt has not taken yet to the one that continues it, after the messages that one has. */
+  movePending(from: string, to: string) {
+    const rows = this.messagesFor(from).filter((m) => m.state === "pending");
+    rows.forEach((m, i) => this.raw.prepare("update messages set attempt_id = ?, created_at = ? where id = ?").run(to, new Date(Date.now() + 1 + i).toISOString(), m.id));
   }
   updateMessage(id: string, state: MessageState) {
     this.raw.prepare("update messages set state = ?, sent_at = coalesce(sent_at, case when ? = 'sent' then ? end) where id = ?").run(state, state, now(), id);

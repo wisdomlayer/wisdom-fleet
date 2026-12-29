@@ -14,6 +14,7 @@ import { ADAPTERS, isHarness } from "./harness/index.ts";
 import * as box from "./sandbox.ts";
 import { fleetHome } from "./paths.ts";
 import * as knowledge from "./knowledge.ts";
+import { tokensText } from "./budget.ts";
 import { FACTORY_FILE, loadFactory, STARTER, STARTER_CULTURE, STARTER_IMPLEMENTER } from "./factory.ts";
 
 const DEFAULT_PORT = Number(process.env.FLEET_PORT ?? 7480);
@@ -131,10 +132,14 @@ function printOpen(open: any[], indent = "      ") {
   }
 }
 
+function contextOf(a: any, budget: number): string {
+  return a.context_tokens ? `context ${tokensText(a.context_tokens)}${budget ? ` of ${tokensText(budget)}` : ""}` : "";
+}
+
 function printLead(lead: any) {
   if (!lead?.attempt) return console.log("No lead deployed. Start one: fleet lead start [--harness claude|codex|pi] \"<goal>\"");
   const a = lead.attempt;
-  console.log(`Lead (${a.harness})  [${a.state}${a.connected || a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]  ${a.last_activity ?? ""}  ${ago(a.last_event_at)}`);
+  console.log(`Lead (${a.harness})  [${a.state}${a.connected || a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]  ${a.last_activity ?? ""}  ${contextOf(a, lead.budget)}  ${ago(a.last_event_at)}`);
   printOpen(lead.open, "  ");
   for (const m of lead.messages) if (m.state !== "accepted") console.log(`  message ${m.id}: ${m.state}`);
 }
@@ -148,7 +153,7 @@ function printBoard(state: any) {
     for (const t of tasks) {
       const a = t.attempt;
       const bits = [t.id, `${t.persona ? `[${t.persona}] ` : ""}${t.title}${t.harness && t.harness !== "claude" ? ` (${t.harness})` : ""}`];
-      if (a) bits.push(`[${a.state}${a.connected || a.headless ? "" : a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]`, a.branch, a.last_activity ?? "", ago(a.last_event_at));
+      if (a) bits.push(`[${a.state}${a.connected || a.headless ? "" : a.state === "exited" || a.state === "stopped" ? "" : ", not connected"}]`, a.branch, a.last_activity ?? "", contextOf(a, t.budget), ago(a.last_event_at));
       if (t.queuedReason) bits.push(t.queuedReason);
       console.log("  " + bits.filter(Boolean).join("  ·  "));
       printOpen(t.open);

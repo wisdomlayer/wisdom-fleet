@@ -76,7 +76,7 @@ export async function buildCandidate(fleet: Fleet, ids: string[], opts: { target
   // 1. Commit each attempt's uncommitted work on its own branch.
   for (const a of attempts) {
     const t = fleet.db.getTask(a.task_id)!;
-    await g.commitAll(a.worktree, `${t.title}\n\nWisdom Fleet task ${t.id}, attempt ${a.n}.\nWisdom session: ${a.session_id}`);
+    await g.commitAll(a.worktree, `${t.title}\n\nWisdom Fleet task ${t.id}, attempt ${a.n}.\nWisdom session: ${fleet.chain(a).map((x) => x.session_id).join(", ")}`);
   }
 
   // 2. Combine on a candidate branch in its own worktree.
