@@ -208,7 +208,7 @@ export async function leadTool(fleet: Fleet, leadAttempt: string, tool: string, 
       const given = fleet.intents.grants(list("sessions"));
       if (given.length) fleet.db.setTaskSessions(t.id, [...new Set([...t.sessions, ...given])]);
       const m = fleet.sendMessage(t.id, s("text"), "lead", await fleet.turnOf(leadAttempt));
-      return `Saved message ${m.id} for ${t.id}; it runs as the worker's next turn.`;
+      return `Saved message ${m.id} for ${t.id}; it runs as the worker's next turn${fleet.queuedReason(fleet.getTask(t.id)) ? `; ${fleet.queuedReason(fleet.getTask(t.id))}` : ""}.`;
     }
     case "read_worker": {
       const t = workerTask(s("task"));

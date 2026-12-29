@@ -98,7 +98,7 @@ function renderBoard() {
       let sub = t.queuedReason || "";
       if (a) {
         if (t.open.length) sub = t.open[0].kind === "approval" ? `Permission: ${t.open[0].payload.summary}` : t.open[0].kind === "question" ? `Question: ${t.open[0].payload.question}` : t.open[0].payload.message;
-        else sub = `${a.last_activity || a.state} · ${ago(a.last_event_at)}`;
+        else if (!t.queuedReason) sub = `${a.last_activity || a.state} · ${ago(a.last_event_at)}`;
       }
       const chips = [
         t.persona ? `<span class="chip good" title="${esc(state.factory?.personas.find((p) => p.id === t.persona)?.summary || "Factory persona")}">${esc(t.persona)}</span>` : "",

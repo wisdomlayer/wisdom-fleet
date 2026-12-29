@@ -236,4 +236,22 @@ test("the lead goes on in a new session once its terminal is still, and hears wh
   await until("the old terminal is gone", () => f.db.getAttempt(one.id)!.exit_code !== null);
   assert.equal(f.db.getAttempt(one.id)!.state, "superseded");
 });
+
+test("a slot is a running turn: an idle worker holds none, and a message to it goes before new tasks", { timeout: 60_000 }, async () => {
+  const f = await start({ maxParallel: "1", workerBudget: "0" });
+  const long = "use 1 use 2 use 3 use 4";
+  const a = await f.createTask({ prompt: `A ${long}`, createdBy: "lead" });
+  const b = await f.createTask({ prompt: `B ${long}`, createdBy: "lead" });
+  const c = await f.createTask({ prompt: "C", createdBy: "lead" });
+  await until("B runs while A is idle, still live", () => attempts(f, b.id)[0]?.state === "working" && attempts(f, a.id)[0].state === "idle");
+  f.sendMessage(a.id, "More for A.", "lead");
+  assert.match(f.queuedReason(f.getTask(a.id)) ?? "", /its message waits for a free slot \(1 of 1 running\)/);
+  await until("everything ran", () => attempts(f, c.id)[0]?.state === "idle" && attempts(f, c.id)[0].turns > 0);
+  assert.equal(attempts(f, a.id).length, 1, "A took it in the same session");
+  assert.equal(f.queuedReason(f.getTask(a.id)), null);
+
+  const rows = f.db.raw.prepare("select attempt_id, type from events where type in ('turn.started', 'turn.ended') order by id").all() as { attempt_id: string; type: string }[];
+  const name = new Map([a, b, c].map((t, i) => [attempts(f, t.id)[0].id, "ABC"[i]]));
+  assert.deepEqual(rows.map((r) => `${name.get(r.attempt_id)} ${r.type.slice(5)}`), ["A started", "A ended", "B started", "B ended", "A started", "A ended", "C started", "C ended"]);
+});
 });

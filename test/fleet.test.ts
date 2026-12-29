@@ -184,7 +184,8 @@ test("the scheduler never runs more than maxParallel and explains why a task wai
   const repo = makeRepo(BASE);
   const fleet = makeFleet(repo);
   fleet.db.setSetting("maxParallel", "1");
-  await attemptWith(fleet, "running one", () => {});
+  const { attempt } = await attemptWith(fleet, "running one", () => {});
+  fleet.db.updateAttempt(attempt.id, { state: "working" });
   const waiting = await fleet.createTask({ prompt: "second" });
   await fleet.schedule();
   const t = fleet.db.getTask(waiting.id)!;

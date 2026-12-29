@@ -328,7 +328,7 @@ export class Db {
   liveAttempts(): Attempt[] {
     return this.raw.prepare("select * from attempts where state in ('starting','idle','working')").all() as Attempt[];
   }
-  /** Live attempts of worker tasks: the ones that count against maxParallel. The lead does not. */
+  /** Live attempts of worker tasks, idle ones included. */
   liveWorkerAttempts(): Attempt[] {
     return this.raw
       .prepare("select a.* from attempts a join tasks t on t.id = a.task_id where a.state in ('starting','idle','working') and t.role = 'worker'")

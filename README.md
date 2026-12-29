@@ -381,4 +381,5 @@ worktrees included, were recorded by Wisdom.
   because Node does not strip types inside `node_modules`.
 - The Wisdom adapter parses Wisdom's plain-text output; a format change in Wisdom needs a parser update.
 - Stopping the daemon keeps agents running, but a reboot ends them; resume their sessions from the board.
-- An idle worker still holds one of the `maxParallel` slots until it is stopped.
+- `maxParallel` and a persona's `max` count running turns. An idle worker has no process and holds no slot;
+  a message to it waits for one, ahead of new tasks. Its sandbox stops once it has reported.

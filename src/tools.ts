@@ -150,7 +150,7 @@ export const LEAD_TOOLS = [
   },
   {
     name: "message_worker",
-    description: "Send a message to a worker. It is saved, then runs the worker's next turn (resuming its session) as soon as the worker is idle. Say where facts come from (task id and turn).",
+    description: "Send a message to a worker. It is saved, then runs the worker's next turn (resuming its session) once the worker is idle and a slot is free. Say where facts come from (task id and turn).",
     inputSchema: { type: "object", properties: { task, text: { type: "string" }, sessions }, required: ["task", "text"] },
   },
   {

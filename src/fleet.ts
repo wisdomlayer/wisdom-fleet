@@ -153,6 +153,8 @@ export class Fleet extends EventEmitter {
   /** Attempts whose session is being continued in a new one, and those where that failed: they go on until their next turn ends. */
   private handing = new Set<string>();
   private keepSession = new Set<string>();
+  /** Containers being stopped: a new turn waits for that, or it would start in one about to end. */
+  private stopping = new Map<string, Promise<void>>();
 
   constructor(o: FleetOptions) {
     super();
@@ -255,10 +257,10 @@ export class Fleet extends EventEmitter {
     this.scheduling = true;
     try {
       for (;;) {
-        const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
-        const live = this.db.liveWorkerAttempts().length;
-        if (live >= max) break;
-        const next = this.db.listTasks().find((t) => t.status === "queued" && t.role === "worker" && !this.personaFull(t));
+        // Workers with a message waiting go first: started work is finished before new work starts.
+        const taken = [...this.busyWorkers(), ...this.waitingWorkers()];
+        if (taken.length >= this.maxParallel()) break;
+        const next = this.db.listTasks().find((t) => t.status === "queued" && t.role === "worker" && !this.personaFull(t, taken));
         if (!next) break;
         this.db.updateTask(next.id, { status: "active" });
         try {
@@ -274,13 +276,40 @@ export class Fleet extends EventEmitter {
     }
   }
 
+  private maxParallel(): number {
+    return Math.max(1, Number(this.setting("maxParallel")) || 3);
+  }
+
+  /** Workers that hold a slot: those with a turn running or about to. An idle worker has no process and holds none. */
+  private busyWorkers(): Attempt[] {
+    return this.db.liveWorkerAttempts().filter((a) => a.state !== "idle" || this.delivering.has(a.id) || this.handing.has(a.id) || this.seats.has(a.id));
+  }
+
+  /** Idle workers with a message to take, which could take it as soon as a slot is free. */
+  private waitingWorkers(): Attempt[] {
+    const busy = this.busyWorkers();
+    return this.db.liveWorkerAttempts().filter(
+      (a) =>
+        !busy.some((b) => b.id === a.id) &&
+        !this.db.openInteractions(a.id).length &&
+        this.db.messagesFor(a.id).some((m) => m.state === "pending") &&
+        !this.personaFull(this.db.getTask(a.task_id)!, busy),
+    );
+  }
+
+  /** Why a queued task, or an idle worker with a message to take, is not running yet. */
   queuedReason(task: Task): string | null {
-    if (task.status !== "queued") return null;
-    const max = Math.max(1, Number(this.setting("maxParallel")) || 3);
-    const live = this.db.liveWorkerAttempts().length;
-    if (live >= max) return `waiting for a free slot (${live} of ${max} running)`;
-    const full = this.personaFull(task);
-    return full ? `waiting: ${full}` : "starting";
+    const a = task.status === "active" && task.role === "worker" && task.current_attempt ? this.db.getAttempt(task.current_attempt) : undefined;
+    const message = a?.state === "idle" && this.db.messagesFor(a.id).some((m) => m.state === "pending");
+    if (task.status !== "queued" && !message) return null;
+    const max = this.maxParallel();
+    const busy = this.busyWorkers();
+    if (message && busy.some((b) => b.id === a.id)) return null;
+    const what = message ? "its message waits" : "waiting";
+    if (busy.length >= max) return `${what} for a free slot (${busy.length} of ${max} running)`;
+    const full = this.personaFull(task, busy);
+    if (full) return message ? `${what}: ${full}` : `waiting: ${full}`;
+    return message ? null : "starting";
   }
 
   /** The repo's factory (.fleet/factory.yaml), read fresh each time; null when there is none. Throws when it is broken. */
@@ -303,7 +332,7 @@ export class Fleet extends EventEmitter {
   }
 
   /** Why a task's persona has no free place (its `max` is reached), or null. */
-  private personaFull(task: Task): string | null {
+  private personaFull(task: Task, busy: Attempt[]): string | null {
     if (!task.persona) return null;
     let persona: Persona | undefined;
     try {
@@ -312,7 +341,7 @@ export class Fleet extends EventEmitter {
       return null; // a broken factory is reported where it is used, not here
     }
     if (!persona?.max) return null;
-    const running = this.db.liveWorkerAttempts().filter((a) => this.db.getTask(a.task_id)?.persona === task.persona).length;
+    const running = busy.filter((a) => this.db.getTask(a.task_id)?.persona === task.persona).length;
     return running >= persona.max ? `${running} of ${persona.max} ${task.persona} workers running` : null;
   }
 
@@ -412,6 +441,7 @@ export class Fleet extends EventEmitter {
    */
   private async prepareContainer(a: Attempt): Promise<{ rt: box.Runtime; name: string; seatDir: string; hostHome: string; image: string; notes: string[] }> {
     const rt = box.runtimeFrom(a.sandbox ?? "")!;
+    await this.stopping.get(a.id);
     const task = this.db.getTask(a.task_id)!;
     const seatDir = path.join(this.paths.seats, a.id);
     const hostHome = path.join(seatDir, "home");
@@ -610,7 +640,10 @@ export class Fleet extends EventEmitter {
         else if (!this.db.getAttempt(attemptId)!.reported && !pendingMsg) this.notifyLead(`${task.id} (${task.title}) finished a turn without reporting.${out.lastText ? ` Its last words: ${out.lastText.slice(0, 300)}` : ""}`);
       }
     }
+    // Its work is reported, so its container need not run on; the next message starts it again.
+    if (wasLive && this.db.getAttempt(attemptId)!.reported) this.stopSandbox(a);
     this.changed("attempt");
+    void this.schedule(); // its slot is free
   }
 
   initialPrompt(task: Task, isRetry: boolean): string {
@@ -862,6 +895,10 @@ export class Fleet extends EventEmitter {
       if (a.state !== "idle" || this.seats.has(a.id) || this.delivering.has(a.id)) continue;
       if (this.db.openInteractions(a.id).length) continue;
       if (!this.db.messagesFor(a.id).some((m) => m.state === "pending")) continue;
+      // Read again each time: the one started just before holds a slot now.
+      const busy = this.busyWorkers();
+      if (busy.length >= this.maxParallel()) break;
+      if (this.personaFull(this.db.getTask(a.task_id)!, busy)) continue;
       if (this.sessionFull(a)) void this.handoff(a.id);
       else this.runTurn(a.id).catch(() => {});
     }
@@ -1347,7 +1384,11 @@ export class Fleet extends EventEmitter {
 
   private stopSandbox(a: Attempt) {
     const rt = box.runtimeFrom(a.sandbox ?? "");
-    if (rt) void box.stopContainer(rt, box.containerName(a.id)).catch(() => {});
+    if (!rt) return;
+    const done = box.stopContainer(rt, box.containerName(a.id)).then(() => {}, () => {}).finally(() => {
+      if (this.stopping.get(a.id) === done) this.stopping.delete(a.id);
+    });
+    this.stopping.set(a.id, done);
   }
 
   /** For a sandboxed seat, runs the repo's own hooks (Wisdom's recording) on the host, with container paths mapped to host paths. */

@@ -41,7 +41,7 @@ const instructions = (fleet: Fleet, task: Task, sandbox: string | null = null): 
 /** Gives a task a live attempt without launching an agent. */
 function live(fleet: Fleet, t: Task) {
   const id = `a${t.id.slice(1)}`;
-  fleet.db.insertAttempt({ id, task_id: t.id, n: 1, worktree: fleet.repo, branch: "b", session_id: crypto.randomUUID(), state: "idle", harness: t.harness });
+  fleet.db.insertAttempt({ id, task_id: t.id, n: 1, worktree: fleet.repo, branch: "b", session_id: crypto.randomUUID(), state: "working", harness: t.harness });
   fleet.db.updateTask(t.id, { current_attempt: id, status: "active" });
 }
 
